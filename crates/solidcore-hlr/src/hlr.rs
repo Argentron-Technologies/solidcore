@@ -36,6 +36,7 @@
 
 pub mod body;
 pub(crate) mod curve;
+mod patches;
 mod silhouette;
 pub(crate) mod spline;
 pub(crate) mod surface;
@@ -2103,10 +2104,14 @@ fn screen_samples(t: &Track, ctx: &Ctx) -> Result<(Vec<(f64, [f64; 2])>, Vec<f64
     ts.push(t.range[0]);
     ts.push(t.range[1]);
     ts.sort_by(f64::total_cmp);
-    let per = match c {
-        C3::Line { .. } => 1,
-        C3::Polyline(_) => 1,
-        _ => 32,
+    // A spline's chords are halved until its pieces' control points stand within the target of
+    // them, which bounds the curve: a chord per control point of a piece is enough to start from
+    // (a thread's helix has thousands of pieces, each sampled 32 times and each chord's hull taken
+    // again on every pass). Four more passes reach as fine as 32 samples a piece did.
+    let (per, passes) = match c {
+        C3::Line { .. } | C3::Polyline(_) => (1, 12),
+        C3::Spline { degree, .. } => ((degree + 1).min(32), 16),
+        C3::Arc { .. } => (32, 12),
     };
     let mut params = Vec::new();
     for w in ts.windows(2) {
@@ -2120,39 +2125,57 @@ fn screen_samples(t: &Track, ctx: &Ctx) -> Result<(Vec<(f64, [f64; 2])>, Vec<f64
     params.push(t.range[1]);
     let screen = |x: f64| view.screen(p.apply(c.at(x)));
     let mut samples: Vec<(f64, [f64; 2])> = params.into_iter().map(|x| (x, screen(x))).collect();
+    // A chord's sag on screen: at its middle, and for a spline its piece's control points'
+    // distance from it, as its piece is held by their hull (a parameterisation racing between
+    // samples cannot hide a swerve from the chord).
+    let chord_sag = |a: &(f64, [f64; 2]), b: &(f64, [f64; 2])| -> ((f64, [f64; 2]), f64) {
+        let m = 0.5 * (a.0 + b.0);
+        let q = screen(m);
+        let hull = c.hull([a.0, b.0]).map_or(0., |h| {
+            h.iter()
+                .map(|x| point_segment(view.screen(p.apply(*x)), a.1, b.1))
+                .fold(0., f64::max)
+        });
+        ((m, q), point_segment(q, a.1, b.1).max(hull))
+    };
+    // Each chord's sag once measured within the target: a chord is measured once, as its ends do
+    // not move, and halved while its sag is past the target.
+    let mut known: Vec<Option<f64>> = vec![None; samples.len().saturating_sub(1)];
     // Halve chords of exact curves until their sag on screen is within the target, so
     // chords stand for the curve closely enough for coincidence and crossing tests.
     if !matches!(c, C3::Line { .. } | C3::Polyline(_)) {
         let target = 1e-7 * scale.max(1.);
-        for _ in 0..12 {
+        for _ in 0..passes {
             if ctx.cancelled() {
                 return Err(HlrError::Cancelled);
             }
             let mut next = Vec::new();
+            let mut next_known = Vec::new();
             let mut split = false;
-            for w in samples.windows(2) {
+            for (w, k) in samples.windows(2).zip(&known) {
                 let (Some(a), Some(b)) = (w.first(), w.get(1)) else {
                     continue;
                 };
                 next.push(*a);
-                let m = 0.5 * (a.0 + b.0);
-                let q = screen(m);
-                // A spline's piece is held by its control points' hull: a parameterisation
-                // racing between samples cannot hide a swerve from the chord.
-                let hull = c.hull([a.0, b.0]).map_or(0., |h| {
-                    h.iter()
-                        .map(|x| point_segment(view.screen(p.apply(*x)), a.1, b.1))
-                        .fold(0., f64::max)
-                });
-                if point_segment(q, a.1, b.1).max(hull) > target && next.len() < 1 << 16 {
-                    next.push((m, q));
+                if let Some(sag) = k {
+                    next_known.push(Some(*sag));
+                    continue;
+                }
+                let (mid, sag) = chord_sag(a, b);
+                if sag > target && next.len() < 1 << 16 {
+                    next.push(mid);
+                    next_known.push(None);
+                    next_known.push(None);
                     split = true;
+                } else {
+                    next_known.push((sag <= target).then_some(sag));
                 }
             }
             if let Some(last) = samples.last() {
                 next.push(*last);
             }
             samples = next;
+            known = next_known;
             if !split {
                 break;
             }
@@ -2172,7 +2195,8 @@ fn screen_samples(t: &Track, ctx: &Ctx) -> Result<(Vec<(f64, [f64; 2])>, Vec<f64
     }
     let sags = samples
         .windows(2)
-        .map(|w| {
+        .zip(known.iter().copied().chain(std::iter::repeat(None)))
+        .map(|(w, k)| {
             fitted
                 + match (c, w.first(), w.get(1)) {
                     (C3::Line { .. }, _, _) => 0.,
@@ -2182,15 +2206,7 @@ fn screen_samples(t: &Track, ctx: &Ctx) -> Result<(Vec<(f64, [f64; 2])>, Vec<f64
                         } => dev,
                         _ => 0.,
                     },
-                    (_, Some(a), Some(b)) => {
-                        let hull = c.hull([a.0, b.0]).map_or(0., |h| {
-                            h.iter()
-                                .map(|x| point_segment(view.screen(p.apply(*x)), a.1, b.1))
-                                .fold(0., f64::max)
-                        });
-                        point_segment(view.screen(p.apply(c.at(0.5 * (a.0 + b.0)))), a.1, b.1)
-                            .max(hull)
-                    }
+                    (_, Some(a), Some(b)) => k.unwrap_or_else(|| chord_sag(a, b).1),
                     _ => 0.,
                 }
         })
@@ -3325,6 +3341,14 @@ fn crossings_past_of(
         /// The grid cells it was put in: first and last column and row.
         cells: [usize; 4],
     }
+    impl SegLike for Seg {
+        fn at(&self) -> (usize, usize) {
+            (self.track, self.i)
+        }
+        fn chord(&self) -> ([f64; 2], [f64; 2], f64) {
+            (self.a, self.b, self.sag)
+        }
+    }
     /// The chords of one crowded cell on a finer grid of the cell's own (see [`CROWDED`]).
     struct Crowd {
         /// Per chord of the cell, by its place in the cell's list: the finer cells its box
@@ -4164,12 +4188,18 @@ fn crossings_past_of(
             sample_param(tracks_ro, tb, ib, v),
         ))
     })?;
+    let ends = ends_on_curves(tracks_ro, ctx, &segs, &grid, idx, n);
     for (&(ta, _, _, tb, _, _), (pa, pb)) in found.iter().zip(refined) {
         if let Some(t) = tracks.get_mut(ta) {
             t.splits.push(pa);
         }
         if let Some(t) = tracks.get_mut(tb) {
             t.splits.push(pb);
+        }
+    }
+    for (ti, x) in ends {
+        if let Some(t) = tracks.get_mut(ti) {
+            t.splits.push(x);
         }
     }
     Ok((count, tests))
@@ -4468,6 +4498,106 @@ fn nearest_param(c: &C3, range: [f64; 2], p: Vec3, tol: f64) -> Option<f64> {
     }
     let t = 0.5 * (lo + hi);
     (dist(t) <= tol).then_some(t)
+}
+
+/// Where a curve ends on another curve on screen, the other's parameter there, for every
+/// track's two ends: `(track, parameter)`. A silhouette runs out on an edge of its face, and the
+/// edge's visibility changes there, as the face beside it turns from facing the viewer to facing
+/// away. At such an end every curve on the surface projects tangent to the outline, so the edge
+/// and the silhouette meet on screen at a tangent and their chords, nearly parallel, can miss
+/// each other by more than the crossing tolerance: the meeting is found from the end itself.
+/// The end is projected onto the other curve's exact image ([`foot`]) and kept within the
+/// tolerance two screen places are one at (as [`classify_track`] has it). An extra split costs
+/// one more piece judged alike, never a wrong one.
+fn ends_on_curves<S: SegLike>(
+    tracks: &[Track],
+    ctx: &Ctx,
+    segs: &[S],
+    grid: &[Vec<usize>],
+    idx: impl Fn([f64; 2]) -> (usize, usize),
+    n: usize,
+) -> Vec<(usize, f64)> {
+    let tol = 1e-7 + 1e-9 * ctx.scale;
+    let mut out = Vec::new();
+    for (ti, t) in tracks.iter().enumerate() {
+        let Some(p) = ctx.scene.get(t.placement) else {
+            continue;
+        };
+        for end in t.range {
+            let q = ctx.view.screen(p.apply(t.c3().at(end)));
+            let (x, y) = idx(q);
+            let Some(cell) = grid.get(y * n + x) else {
+                continue;
+            };
+            let mut seen: Vec<usize> = Vec::new();
+            for s in cell.iter().filter_map(|i| segs.get(*i)) {
+                let (other, i) = s.at();
+                if other == ti || seen.contains(&other) {
+                    continue;
+                }
+                let (a, b, sag) = s.chord();
+                if point_segment(q, a, b) > sag + tol {
+                    continue;
+                }
+                if let Some(x) = foot(tracks, ctx, other, i, q).filter(|(_, d)| *d <= tol) {
+                    seen.push(other);
+                    out.push((other, x.0));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The chords [`ends_on_curves`] looks through: whose they are and where.
+trait SegLike {
+    /// The track and the chord's place along it.
+    fn at(&self) -> (usize, usize);
+    /// The chord's screen ends and its sag.
+    fn chord(&self) -> ([f64; 2], [f64; 2], f64);
+}
+
+/// The parameter of the point of track `ti`'s image nearest the screen point `q`, starting from
+/// its chord `i` and staying on that chord's stretch of the curve, and how far from `q` it is:
+/// Newton steps on `(f(x) - q) · f'(x) = 0` with `f''` left out (Gauss-Newton), which converge
+/// fast where `q` lies on the curve, the case it is for. A polyline's chords are its curve.
+fn foot(tracks: &[Track], ctx: &Ctx, ti: usize, i: usize, q: [f64; 2]) -> Option<(f64, f64)> {
+    let t = tracks.get(ti)?;
+    let p = ctx.scene.get(t.placement)?;
+    let (x0, x1) = (t.samples.get(i)?.0, t.samples.get(i + 1)?.0);
+    let f = |x: f64| ctx.view.screen(p.apply(t.c3().at(x)));
+    let gap = |x: f64| {
+        let s = f(x);
+        det::hypot(s[0] - q[0], s[1] - q[1])
+    };
+    let (a, b) = (f(x0), f(x1));
+    let e = [b[0] - a[0], b[1] - a[1]];
+    let l2 = e[0] * e[0] + e[1] * e[1];
+    let along = if l2 > 0. {
+        (((q[0] - a[0]) * e[0] + (q[1] - a[1]) * e[1]) / l2).clamp(0., 1.)
+    } else {
+        0.
+    };
+    let mut x = x0 + (x1 - x0) * along;
+    if !matches!(t.c3(), C3::Polyline(_)) {
+        for _ in 0..30 {
+            let s = f(x);
+            let d = ctx.view.screen(p.apply(t.c3().d1(x)) - p.translation);
+            let dd = d[0] * d[0] + d[1] * d[1];
+            if dd <= 0. || !dd.is_finite() {
+                break;
+            }
+            let step = ((s[0] - q[0]) * d[0] + (s[1] - q[1]) * d[1]) / dd;
+            let next = vec::clamp_to(x - step, x0.min(x1), x0.max(x1));
+            if (next - x).abs() <= 1e-15 * (1. + x.abs()) {
+                x = next;
+                break;
+            }
+            x = next;
+        }
+    }
+    let d = gap(x);
+    d.is_finite().then_some((x, d))
 }
 
 fn sample_param(tracks: &[Track], t: usize, i: usize, f: f64) -> f64 {

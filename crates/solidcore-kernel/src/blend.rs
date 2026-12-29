@@ -18,4 +18,5 @@ pub mod fillet_section;
 pub mod foot_blend;
 pub mod hcr;
 pub mod ids;
+pub mod repeats;
 pub mod round_room;

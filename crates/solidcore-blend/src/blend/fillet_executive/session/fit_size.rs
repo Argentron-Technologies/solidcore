@@ -46,8 +46,10 @@ use crate::blend::fillet_solver::p1::{
     test_manifold_tangent_rollover, FilletSolverType, FilletSurfaceGeneratorType, RolledEdge,
     SeamDomain,
 };
+use crate::blend::repeats;
 use crate::error::blend::{BlendFailure, SolverFailure};
 use crate::error::{EntityRef, Failure, Result, SolidError, SM_ERR_NULL_POINTER};
+use crate::geom::content::Digest;
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
 use crate::geom::global_solver::SolverOperation;
@@ -518,6 +520,29 @@ impl EdgeSpine {
     }
 }
 
+/// What a search can change of an offset surface: its distance's bits, and the extension it
+/// holds, by where it is (a new one is made before the one it replaces is dropped).
+type OffsetState = (u64, Option<*const Surface>);
+
+/// The state of each of the solver's offset surfaces now.
+///
+/// # Errors
+/// `SM_ERR_NULL_POINTER` without both offset surfaces.
+fn offsets_state(solver: &SolverObject) -> Result<[OffsetState; 2]> {
+    let of = |rail: usize| -> Result<OffsetState> {
+        let slot = solver
+            .base()
+            .surface(rail)?
+            .ok_or_else(offset_surface_missing)?;
+        let extension = slot
+            .surface
+            .surface
+            .with_extended_base_surface(|e| e.map(std::ptr::from_ref));
+        Ok((slot.surface.offset_distance().to_bits(), extension))
+    };
+    Ok([of(0)?, of(1)?])
+}
+
 /// Prepared per-solver data reused across repeated [`ball_touching`] / [`ball_through_at`]
 /// queries along boundary edges: avoids re-cloning both base surfaces, recomputing their
 /// extended domains, and re-fetching the filleted edge's curve on every sample.
@@ -529,6 +554,9 @@ pub(super) struct BallSearch {
     spines: [Option<EdgeSpine>; 2],
     approx_tol_3d: f64,
     edge: Option<(crate::curve::curve::Curve, Extent1d, bool)>,
+    /// Not the fork's: what its balls read of the solver, while one blend's are kept
+    /// ([`repeats::ball_search`]), and the state of its offset surfaces then.
+    kept: Option<(Digest, [OffsetState; 2])>,
 }
 
 impl BallSearch {
@@ -571,6 +599,28 @@ impl BallSearch {
             rolled_edges[1]
                 .and_then(|r| EdgeSpine::from_surface(&bases[1], r.fan, &nats[1], &domains[1])),
         ];
+        let kept = {
+            let base = solver.base();
+            let s0 = base.surface(0)?.ok_or_else(offset_surface_missing)?;
+            let s1 = base.surface(1)?.ok_or_else(offset_surface_missing)?;
+            // a side rolled onto an edge is searched in closed form: nothing to keep
+            let rolled = rolled_edges.iter().any(Option::is_some);
+            (!rolled)
+                .then(|| {
+                    let numbers = [radii[0], radii[1], approx_tol_3d];
+                    repeats::ball_search(
+                        k,
+                        [&s0.surface.surface, &s1.surface.surface],
+                        &domains,
+                        &numbers,
+                    )
+                })
+                .flatten()
+        };
+        let kept = match kept {
+            Some(search) => Some((search, offsets_state(solver)?)),
+            None => None,
+        };
         Ok(Self {
             bases,
             domains,
@@ -579,6 +629,7 @@ impl BallSearch {
             spines,
             approx_tol_3d,
             edge: None,
+            kept,
         })
     }
 
@@ -638,8 +689,37 @@ impl BallSearch {
         Ok((on, (off - on) / r))
     }
 
-    /// [`ball_touching`] reusing this prepared solver state.
+    /// [`ball_touching`] reusing this prepared solver state. Not the fork's: the same ball again
+    /// in one blend is the one found before ([`repeats`]). Only a search that extended neither
+    /// of the solver's surfaces is kept, so one left out leaves the solver as making it would.
     pub(super) fn ball_touching(
+        &self,
+        k: &Kernel,
+        solver: &mut SolverObject,
+        lk: usize,
+        q: Point3,
+        max: f64,
+        ratio: Option<[f64; 2]>,
+    ) -> Result<Option<(f64, f64, Point3)>> {
+        let search = match &self.kept {
+            Some((search, state)) if offsets_state(solver)? == *state => search,
+            _ => return self.search_ball_touching(k, solver, lk, q, max, ratio),
+        };
+        let [ratio_0, ratio_1] = ratio.unwrap_or([1.0, 1.0]);
+        let asked = [lk as f64, q.x, q.y, q.z, max, ratio_0, ratio_1];
+        let key = repeats::ball_key(search, &asked);
+        if let Some(ball) = repeats::kept_ball(key) {
+            return Ok(ball);
+        }
+        let ball = self.search_ball_touching(k, solver, lk, q, max, ratio)?;
+        if self.kept.as_ref().map(|kept| kept.1) == Some(offsets_state(solver)?) {
+            repeats::keep_ball(key, ball);
+        }
+        Ok(ball)
+    }
+
+    /// [`Self::ball_touching`]'s search.
+    fn search_ball_touching(
         &self,
         k: &Kernel,
         solver: &mut SolverObject,
@@ -1861,6 +1941,24 @@ pub(super) struct MeetingPlaces {
     pub(super) past_an_end: bool,
 }
 
+/// (not upstream) What [`bands_meet_at`]'s search leaves of the two balls' sizes, for a pair it is
+/// not run on: both the size of `this`, which `other`'s may lie a rounding from.
+///
+/// # Errors
+/// `SM_ERR_NULL_POINTER` without an offset surface ([`SolverFailure::OffsetSurfaceMissing`]).
+pub(super) fn leave_one_size(this: &mut SolverObject, other: &mut SolverObject) -> Result<()> {
+    let own = |s: &SolverObject| -> Result<f64> {
+        let slot = s.base().surface(0)?.ok_or_else(offset_surface_missing)?;
+        Ok(slot.surface.offset_distance().abs())
+    };
+    let (size, others) = (own(this)?, own(other)?);
+    if size.to_bits() != others.to_bits() {
+        set_ball_radius(this, size)?;
+        set_ball_radius(other, size)?;
+    }
+    Ok(())
+}
+
 /// `SmFilletSolver::BandsMeetAt(rOther, lMine, lTheirs, ...)`: the radius at which this
 /// constant ball's rail on its face `mine` first reaches into the band `other` takes off
 /// the same face (its face `theirs`), both blends at that radius. `None` where the two do
@@ -2013,6 +2111,7 @@ pub(super) fn bands_meet_at(
     };
     let stations = 'stations: {
         if !places.along {
+            leave_one_size(this, other)?;
             break 'stations None;
         }
         k.work_counters.add_band_meet_search();

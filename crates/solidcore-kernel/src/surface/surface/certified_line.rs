@@ -577,26 +577,28 @@ pub(crate) const MAX_DROP_ENCLOSURES: usize = MAX_SOLVE_BOXES;
 /// Three intervals: a vector's components, or a box in `(u, v, t)`.
 type I3 = [Ivl; 3];
 
-/// The nets a thread keeps [`MiddleMemo`]s for, the most recently used last.
-type SharedMemos = std::collections::VecDeque<(Vec<u64>, std::rc::Rc<MiddleMemo>)>;
+/// The nets [`MiddleMemo`]s are kept for, the most recently used last.
+type SharedMemos = std::collections::VecDeque<(Vec<u64>, Arc<MiddleMemo>)>;
 
-/// The most nets whose [`MiddleMemo`]s a thread keeps for the passes of later solves.
-const SHARED_MEMO_NETS: usize = 8;
+/// The most nets whose [`MiddleMemo`]s are kept for the passes of later solves.
+const SHARED_MEMO_NETS: usize = 64;
 
-thread_local! {
-    /// The [`MiddleMemo`] of each net this thread's passes enclosed lately, keyed by every
-    /// word of the net (its degrees, counts, knots and weighted points, each `f64` by its
-    /// bits): a solve on the same net, the next line an operation solves against the same
-    /// face, takes the middles the last one computed. A key is the whole net, so two nets
-    /// share a memo only when they are the same net, and an enclosure is the one computed
-    /// afresh, bit for bit.
-    static SHARED_MEMOS: core::cell::RefCell<SharedMemos> =
-        const { core::cell::RefCell::new(std::collections::VecDeque::new()) };
-}
+/// The most bytes the kept [`MiddleMemo`]s hold when a net is looked up: the oldest are let go
+/// past it.
+const SHARED_MEMOS_BYTES: usize = 192 << 20;
 
-/// The [`MiddleMemo`] this thread keeps for `net` ([`SHARED_MEMOS`]), made and kept (the
-/// oldest let go past [`SHARED_MEMO_NETS`]) where it keeps none.
-fn shared_memo(net: &Nurbs) -> std::rc::Rc<MiddleMemo> {
+/// The [`MiddleMemo`] of each net the passes enclosed lately, on any thread, keyed by every
+/// word of the net (its degrees, counts, knots and weighted points, each `f64` by its
+/// bits): a solve on the same net, the next line an operation solves against the same
+/// face, takes the middles the last one computed. A key is the whole net, so two nets
+/// share a memo only when they are the same net, and an enclosure is the one computed
+/// afresh, bit for bit.
+static SHARED_MEMOS: std::sync::Mutex<SharedMemos> =
+    std::sync::Mutex::new(std::collections::VecDeque::new());
+
+/// The [`MiddleMemo`] kept for `net` ([`SHARED_MEMOS`]), made and kept (the oldest let go past
+/// [`SHARED_MEMO_NETS`] and [`SHARED_MEMOS_BYTES`]) where there is none.
+fn shared_memo(net: &Nurbs) -> Arc<MiddleMemo> {
     let mut key = Vec::new();
     key.extend([net.p, net.q, net.nu, net.nv].map(count_word));
     key.push(count_word(net.u.len()));
@@ -604,27 +606,32 @@ fn shared_memo(net: &Nurbs) -> std::rc::Rc<MiddleMemo> {
     key.push(count_word(net.v.len()));
     key.extend(net.v.iter().map(|x| x.to_bits()));
     key.extend(net.pw.iter().map(|x| x.to_bits()));
-    SHARED_MEMOS.with(|held| {
-        // (a borrow refused shares nothing: this net gets a memo of its own)
-        let Ok(mut held) = held.try_borrow_mut() else {
-            return std::rc::Rc::new(MiddleMemo::default());
-        };
-        if let Some(entry) = held
-            .iter()
-            .position(|(k, _)| *k == key)
-            .and_then(|at| held.remove(at))
-        {
-            let memo = entry.1.clone();
-            held.push_back(entry);
-            return memo;
-        }
-        if held.len() >= SHARED_MEMO_NETS {
-            held.pop_front();
-        }
-        let memo = std::rc::Rc::new(MiddleMemo::default());
-        held.push_back((key, memo.clone()));
+    // (a lock refused shares nothing: this net gets a memo of its own)
+    let Ok(mut held) = SHARED_MEMOS.lock() else {
+        return Arc::new(MiddleMemo::shared());
+    };
+    let memo = if let Some(entry) = held
+        .iter()
+        .rposition(|(k, _)| *k == key)
+        .and_then(|at| held.remove(at))
+    {
+        let memo = Arc::clone(&entry.1);
+        held.push_back(entry);
         memo
-    })
+    } else {
+        let memo = Arc::new(MiddleMemo::shared());
+        held.push_back((key, Arc::clone(&memo)));
+        memo
+    };
+    let mut bytes = held
+        .iter()
+        .fold(0_usize, |n, (_, m)| n.saturating_add(m.held_bytes()));
+    while held.len() > 1 && (held.len() > SHARED_MEMO_NETS || bytes > SHARED_MEMOS_BYTES) {
+        if let Some((_, oldest)) = held.pop_front() {
+            bytes = bytes.saturating_sub(oldest.held_bytes());
+        }
+    }
+    memo
 }
 
 /// The exact net of a surface the certified pass runs on, with its parameter range.
@@ -691,7 +698,7 @@ impl<M> LineNetOf<M> {
 }
 
 impl LineNetParts {
-    /// The net with the memo this thread keeps for it ([`shared_memo`]), where it keeps one:
+    /// The net with the memo kept for it ([`shared_memo`]), where it keeps one:
     /// its enclosures are the ones computed afresh, bit for bit, on any thread.
     fn on_this_thread(&self) -> LineNet {
         let keeps = self.memo;
@@ -701,19 +708,15 @@ impl LineNetParts {
     }
 }
 
-/// A [`LineNet`]'s [`MiddleMemo`], shared with every net of the same words on this thread
+/// A [`LineNet`]'s [`MiddleMemo`], shared with every net of the same words on any thread
 /// ([`shared_memo`]); none with [`Kernel::memoize_curve_caches`] off, where every enclosure
 /// is computed in full. A clone starts a memo of its own: a clone may be changed after.
 #[derive(Debug)]
-pub(crate) struct NetMemo(Option<std::rc::Rc<MiddleMemo>>);
+pub(crate) struct NetMemo(Option<Arc<MiddleMemo>>);
 
 impl Clone for NetMemo {
     fn clone(&self) -> Self {
-        NetMemo(
-            self.0
-                .as_ref()
-                .map(|_| std::rc::Rc::new(MiddleMemo::default())),
-        )
+        NetMemo(self.0.as_ref().map(|_| Arc::new(MiddleMemo::default())))
     }
 }
 

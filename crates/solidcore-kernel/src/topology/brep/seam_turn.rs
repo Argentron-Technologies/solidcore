@@ -73,6 +73,45 @@ pub fn store_exact_seam_curves(k: &mut Kernel, b: &mut Brep) -> Result<()> {
     })
 }
 
+/// (not upstream, K-B-8) Every edge whose curve is a curve on a surface along an exact iso
+/// line of it ([`p5::exact_bspline_of_edge`] at tolerance zero: a UV line of exactly constant
+/// u or v on a B-spline-kind surface) stored as that iso curve, the same curve exactly, in the
+/// spline form the record carries; both trims and every attribute kept
+/// ([`face1::store_imported_seam_curve`]). Other edges are left as they are.
+///
+/// A boolean whose faces lie on one closed surface with their seams in different places
+/// (a pocket's wall swept from an arc across the start of a boss's full cylinder, and that
+/// cylinder's face) splits the face it keeps where it crosses the seam of the surface it keeps
+/// ([`face1::split_at_seam`]), which needs the new edge as a curve on the surface; the edge
+/// then runs along the surface's seam ruling, between the two pieces or on one, and the
+/// record cannot carry a curve on a surface. Stored as the ruling, the body is written.
+///
+/// # Errors
+/// The topology queries or exact iso-curve conversion can refuse.
+pub fn store_exact_iso_curves(k: &mut Kernel, b: &mut Brep) -> Result<()> {
+    let mut isos = Vec::new();
+    for e in b.edge_list().to_vec() {
+        if matches!(
+            b.edge(e)?.curve.as_ref().map(crate::curve::curve::Curve::kind),
+            Some(CurveKind::CrvOnSurf(_))
+        ) {
+            let interval = b.edge(e)?.interval;
+            if p5::exact_bspline_of_edge(k, b, e, interval, 0.0)?.is_some() {
+                isos.push(e);
+            }
+        }
+    }
+    if isos.is_empty() {
+        return Ok(());
+    }
+    p3::edit_brep(k, b, |k, b, scope| {
+        for e in isos {
+            face1::store_imported_seam_curve(k, b, e, scope.env)?;
+        }
+        Ok(())
+    })
+}
+
 /// Gives face `f` the surface `turned`, which is `f`'s own surface placed again about its axis
 /// (the same point set, its seam on another ruling), in one edit ([`p3::edit_brep`], so the
 /// body's attributes follow the splits and joins):

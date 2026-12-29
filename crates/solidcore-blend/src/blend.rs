@@ -59,6 +59,7 @@ pub mod rim_round;
 pub mod rim_run_out;
 pub mod round_chain;
 pub mod round_into_wall;
+pub use solidcore_kernel::blend::repeats;
 pub use solidcore_kernel::blend::round_room;
 pub mod rounds_run_into;
 pub mod run_on;

@@ -6693,6 +6693,8 @@ impl BrepCreationAccess<FilletObject> for SessionObjects<'_> {
         }
         let mut open_ends = BTreeMap::new();
         let mut out = Vec::new();
+        // the least size of `out`: the caller names that one alone (the first of equals)
+        let mut least = f64::INFINITY;
         for a in &paired {
             k.check_cancelled(OP)?;
             for b in &paired {
@@ -6725,9 +6727,7 @@ impl BrepCreationAccess<FilletObject> for SessionObjects<'_> {
                                 .flatten()
                                 .any(|v| open.contains(v)),
                         };
-                        if !places.along && !places.past_an_end {
-                            continue;
-                        }
+                        let balls_apart = !places.along && !places.past_an_end;
                         let planar = planar_bands::supports(
                             self.target,
                             self.solver(ia)?,
@@ -6735,6 +6735,14 @@ impl BrepCreationAccess<FilletObject> for SessionObjects<'_> {
                             ka,
                             kb,
                         )?;
+                        let skip = if planar {
+                            a.planar_size_at_least(b, [ka, kb]) > least
+                        } else {
+                            balls_apart
+                        };
+                        if skip && planar {
+                            continue;
+                        }
                         let mut corners = Vec::new();
                         if planar {
                             for &object in solvers {
@@ -6757,6 +6765,17 @@ impl BrepCreationAccess<FilletObject> for SessionObjects<'_> {
                         ) else {
                             return Err(invalid("solver is not live in this session"));
                         };
+                        if skip {
+                            let left = fit_size::leave_one_size(&mut this, &mut other);
+                            if let Some(slot) = self.solvers.get_mut(ia.0 as usize) {
+                                *slot = Some(this);
+                            }
+                            if let Some(slot) = self.solvers.get_mut(ib.0 as usize) {
+                                *slot = Some(other);
+                            }
+                            left?;
+                            continue;
+                        }
                         // Select the construction from the support definitions. A planar
                         // contact query that fails never falls back to a sampled search.
                         let meet = (|| -> Result<Option<BandFit<FilletObject>>> {
@@ -6832,6 +6851,7 @@ impl BrepCreationAccess<FilletObject> for SessionObjects<'_> {
                                 meet.size /= own;
                                 meet.kind = FitKind::Scale;
                             }
+                            least = least.min(meet.size);
                             out.push(meet);
                         }
                     }
@@ -6850,8 +6870,48 @@ struct PairedBand {
     ends: [Option<VertexId>; 2],
     /// The face each rail lies on.
     faces: [Option<FaceId>; 2],
-    /// How far its band reaches, where that is known in closed form.
+    /// How far its band reaches, where that is known in closed form; for a chamfer, by a ball's
+    /// construction, not its own ([`planar_bands`]).
     reach: Option<band_reach::BandReach>,
+    /// What bounds the size of that construction's contact from below.
+    flat: Option<FlatBand>,
+}
+
+/// A chamfer's part of the least size at which [`planar_bands::contact`] can name it.
+struct FlatBand {
+    /// A box proved to hold the edge.
+    around: Extent3d,
+    /// Whether the edge is a straight line: two of those have a construction of their own.
+    straight: bool,
+    /// The width of its band on each face.
+    widths: [f64; 2],
+    /// Its first offset's size.
+    offset: f64,
+    /// The edge's tolerance.
+    tolerance: f64,
+}
+
+impl FlatBand {
+    /// `None` where any part of it is not known: nothing is skipped then.
+    fn of(k: &Kernel, target: &Brep, edge: EdgeId, solver: &SolverObject) -> Option<Self> {
+        let [w0, w1] = solver.base().chamfer.as_ref()?.setbacks();
+        let offset = solver.constant_offsets().ok()??.first()?.abs();
+        let curve = crate::topology::edge::evaluation_curve(target, edge).ok()??;
+        let interval = crate::topology::edge::interval(target, edge).ok()?;
+        Some(Self {
+            around: curve.certified_bounding_box(k, &interval).ok()??,
+            straight: matches!(curve.kind(), crate::curve::curve::CurveKind::Line(_)),
+            widths: [w0, w1],
+            offset,
+            tolerance: crate::topology::edge::tolerance(target, edge).ok()?,
+        })
+    }
+
+    /// The largest coordinate of its box.
+    fn farthest(&self) -> f64 {
+        let (low, high) = (self.around.min(), self.around.max());
+        low.max_dimension().max(high.max_dimension())
+    }
 }
 
 impl PairedBand {
@@ -6877,11 +6937,16 @@ impl PairedBand {
                 *face = eu::face(target, edgeuse)?;
             }
         }
-        // a chamfer's bands may meet by their own construction (`planar_bands`), not a ball's
-        let reach = if solver.base().chamfer.is_none() {
-            band_reach::BandReach::of(k, target, solver)?
+        // (not upstream) a chamfer's too: on faces its own construction does not take, its bands
+        // are searched as the ball's. What cannot be read there proves nothing, and is searched.
+        let chamfer = solver.base().chamfer.is_some();
+        let (reach, flat) = if chamfer {
+            (
+                band_reach::BandReach::of(k, target, solver).unwrap_or(None),
+                FlatBand::of(k, target, edge, solver),
+            )
         } else {
-            None
+            (band_reach::BandReach::of(k, target, solver)?, None)
         };
         Ok(Some(Self {
             solver: id,
@@ -6889,7 +6954,36 @@ impl PairedBand {
             ends: [start, end],
             faces,
             reach,
+            flat,
         }))
+    }
+
+    /// (not upstream) A size [`planar_bands::contact`] does not go below for the bands on
+    /// `rails`, `0` where none is proved. It names the gap between the two edges over the two
+    /// widths, times the first offset or, for a common scale, less a thousand tolerances; the
+    /// gap is no less than that between boxes that hold the edges. Two straight edges have
+    /// another construction, whose size that does not bound.
+    fn planar_size_at_least(&self, other: &Self, rails: [usize; 2]) -> f64 {
+        let (Some(a), Some(b)) = (&self.flat, &other.flat) else {
+            return 0.0;
+        };
+        let ([Some(wa), Some(wb)], false) = (
+            [a.widths.get(rails[0]), b.widths.get(rails[1])],
+            a.straight && b.straight,
+        ) else {
+            return 0.0;
+        };
+        // a billionth of the coordinates, far more than their roundings
+        let rounding = 1.0e-9 * (a.farthest() + b.farthest());
+        let gap = a.around.min_distance(&b.around)
+            - 1000.0 * a.tolerance.max(b.tolerance)
+            - rounding;
+        let size = gap / (wa + wb) * a.offset.min(1.0) * (1.0 - 1.0e-9);
+        if size > 0.0 {
+            size
+        } else {
+            0.0
+        }
     }
 
     /// Whether the two bands are proved not to meet abreast of their edges.

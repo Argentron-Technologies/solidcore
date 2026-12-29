@@ -1002,6 +1002,89 @@ mod tests {
         assert!(body.faces.iter().all(|f| f.bound == 0.));
     }
 
+    /// A shaft (radius 10 to z = 30, then radius 6 to z = 50) with a cross hole of radius 3 along
+    /// x at z = 15, seen along +y. The hole's two silhouettes, the rulings at z = 12 and z = 18,
+    /// run inside the shaft behind its front wall: both are hidden from end to end, 20 long. The
+    /// lower one is level with the lowest point of the hole's opening on the far side of the
+    /// wall's chart, straight above the point the wall's trim measures parity from, so the
+    /// parity path turns its corner on that vertex. The shaft's own outline is cut by the hole:
+    /// visible from z = 0 to 12 and 18 to 30 on both sides.
+    #[test]
+    fn a_cross_holes_silhouettes_are_hidden_behind_the_wall_in_front() {
+        use crate::boolean::{boolean, BooleanOp};
+        let shaft = boolean(
+            crate::body::make_cylinder([0.; 3], 10., 30.).unwrap(),
+            crate::body::make_cylinder([0., 0., 30.], 6., 20.).unwrap(),
+            BooleanOp::Union,
+        )
+        .unwrap()
+        .unwrap();
+        let pin = crate::body::make_cylinder([0.; 3], 3., 40.).unwrap();
+        pin.transform(&[
+            [0., 0., -1., 0.],
+            [0., 1., 0., 0.],
+            [1., 0., 0., 0.],
+            [-20., 0., 15., 1.],
+        ])
+        .unwrap();
+        let b = boolean(shaft, pin, BooleanOp::Subtract).unwrap().unwrap();
+        let (rec, _) = b.to_record().unwrap();
+        let o = Options::default();
+        let def = prepare(&rec, &o).unwrap();
+        let view = View::new(Vec3::new(0., 1., 0.), Vec3::new(0., 0., 1.)).unwrap();
+        let p = Placement {
+            body: 0,
+            rotation: [
+                Vec3::new(1., 0., 0.),
+                Vec3::new(0., 1., 0.),
+                Vec3::new(0., 0., 1.),
+            ],
+            translation: Vec3::new(0., 0., 0.),
+        };
+        let d = hidden_lines(&[def], &[p], &view, &o, &|| false).unwrap();
+        // Each silhouette piece that is a horizontal or vertical line on screen, by where it lies:
+        // (height or abscissa, visibility) with its length summed.
+        let mut runs: std::collections::BTreeMap<(bool, i64, String), f64> =
+            std::collections::BTreeMap::new();
+        for l in &d.lines {
+            if !matches!(l.source, Source::Silhouette { .. }) {
+                continue;
+            }
+            for pc in &l.pieces {
+                for g in &pc.geometry {
+                    let Seg2::Line { a, b } = g else { continue };
+                    let level = (a.y - b.y).abs() < 1e-9;
+                    if !(level || (a.x - b.x).abs() < 1e-9) {
+                        continue;
+                    }
+                    let at = if level { a.y } else { a.x };
+                    let key = (
+                        level,
+                        (at * 1e6).round() as i64,
+                        format!("{:?}", pc.visibility),
+                    );
+                    // Level or upright: its length is its run in the one coordinate.
+                    *runs.entry(key).or_default() += (a.x - b.x).abs() + (a.y - b.y).abs();
+                }
+            }
+        }
+        let len = |level: bool, at: f64, vis: &str| {
+            runs.get(&(level, (at * 1e6).round() as i64, vis.to_string()))
+                .copied()
+                .unwrap_or(0.)
+        };
+        for z in [12., 18.] {
+            assert!((len(true, z, "Hidden") - 20.).abs() < 1e-9, "{z}: {runs:?}");
+            assert_eq!(len(true, z, "Visible"), 0., "{z}: {runs:?}");
+        }
+        for x in [-10., 10.] {
+            assert!(
+                (len(false, x, "Visible") - 24.).abs() < 1e-9,
+                "{x}: {runs:?}"
+            );
+        }
+    }
+
     /// A deviation scales with the curve; an analytic curve stays analytic and a sampled zero
     /// stays sampled.
     #[test]

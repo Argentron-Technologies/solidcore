@@ -79,6 +79,13 @@ impl Binomials {
             .copied()
             .unwrap_or(0.0)
     }
+
+    /// Row `n` of the triangle, `C(n, 0..=n)` (empty past `2 * MAX_DEGREE`): the values
+    /// [`Self::get`] gives, read once for a loop over `k`.
+    #[must_use]
+    pub fn row(&self, n: usize) -> &[f64] {
+        self.rows.get(n).map_or(&[], Vec::as_slice)
+    }
 }
 
 /// The rows [`Bernstein2::values_on`] keeps on hand for a low degree.
@@ -184,22 +191,27 @@ impl Bernstein2 {
             return Err(invalid("Bernstein product degree too large"));
         }
         let mut out = vec![0.0; (du + 1) * (dv + 1)];
-        // the second factor's scaled coefficients, each the same product as in the loop below
-        // (`y C(du_b, ib) C(dv_b, jb)`, multiplied in that order), made once instead of once
-        // per coefficient of the first factor
-        let mut scaled = Vec::with_capacity(other.c.len());
-        for (ib, rb) in other.rows().enumerate() {
-            for (jb, &y) in rb.iter().enumerate() {
-                scaled.push(y * b.get(other.du, ib) * b.get(other.dv, jb));
+        // each factor's scaled coefficients (`y C(du_b, ib) C(dv_b, jb)`, multiplied in that
+        // order), made once; the binomial rows are read as slices (`Binomials::row`, the
+        // values `get` gives), and the sums below take the same terms in the same order as
+        // one coefficient at a time would, so every coefficient is the same number
+        let scale = |p: &Self| -> Vec<f64> {
+            let (ru, rv) = (b.row(p.du), b.row(p.dv));
+            let mut s = Vec::with_capacity(p.c.len());
+            for (row, &cu) in p.rows().zip(ru) {
+                for (&y, &cv) in row.iter().zip(rv) {
+                    s.push(y * cu * cv);
+                }
             }
-        }
-        let width = other.dv + 1;
-        for (ia, ra) in self.rows().enumerate() {
+            s
+        };
+        let (sa, sb) = (scale(self), scale(other));
+        let (wa, wb, w) = (self.dv + 1, other.dv + 1, dv + 1);
+        for (ia, ra) in sa.chunks_exact(wa).enumerate() {
             for (ja, &x) in ra.iter().enumerate() {
-                let x = x * b.get(self.du, ia) * b.get(self.dv, ja);
-                for (ib, rb) in scaled.chunks(width).enumerate() {
-                    let row = (ia + ib) * (dv + 1) + ja;
-                    if let Some(slots) = out.get_mut(row..row + rb.len()) {
+                for (ib, rb) in sb.chunks_exact(wb).enumerate() {
+                    let start = (ia + ib) * w + ja;
+                    if let Some(slots) = out.get_mut(start..start + wb) {
                         for (slot, &y) in slots.iter_mut().zip(rb) {
                             *slot += x * y;
                         }
@@ -207,9 +219,10 @@ impl Bernstein2 {
                 }
             }
         }
-        for (i, row) in out.chunks_mut(dv + 1).enumerate() {
-            for (j, slot) in row.iter_mut().enumerate() {
-                *slot /= b.get(du, i) * b.get(dv, j);
+        let (ru, rv) = (b.row(du), b.row(dv));
+        for (row, &cu) in out.chunks_exact_mut(w).zip(ru) {
+            for (slot, &cv) in row.iter_mut().zip(rv) {
+                *slot /= cu * cv;
             }
         }
         Self::new(du, dv, out)
@@ -400,12 +413,15 @@ impl Bernstein2 {
     /// reparametrised to `[0, 1]` (de Casteljau).
     #[must_use]
     pub fn split_v(&self, t: f64) -> (Self, Self) {
-        let mut left = Vec::with_capacity(self.c.len());
-        let mut right = Vec::with_capacity(self.c.len());
-        for row in self.rows() {
-            let (l, r) = split_1d(row, t);
-            left.extend(l);
-            right.extend(r);
+        let mut left = vec![0.0; self.c.len()];
+        let mut right = vec![0.0; self.c.len()];
+        let mut cur = Vec::with_capacity(self.dv + 1);
+        for ((row, l), r) in self
+            .rows()
+            .zip(left.chunks_exact_mut(self.dv + 1))
+            .zip(right.chunks_exact_mut(self.dv + 1))
+        {
+            split_1d_into(row, t, &mut cur, l, r);
         }
         (
             Self {
@@ -424,8 +440,47 @@ impl Bernstein2 {
     /// The two halves split at `t` of the first parameter.
     #[must_use]
     pub fn split_u(&self, t: f64) -> (Self, Self) {
-        let (l, r) = self.transpose().split_v(t);
-        (l.transpose(), r.transpose())
+        // de Casteljau down the rows, every column at once: each column's numbers are those
+        // the split of the transposed polynomial's rows takes (the same `(1 - t) a + t b` on
+        // the same operands), written straight into place instead of through two transposes
+        let w = self.dv + 1;
+        let n = self.du + 1;
+        let mut cur = self.c.clone();
+        let mut left = vec![0.0; self.c.len()];
+        let mut right = vec![0.0; self.c.len()];
+        for level in 0..n {
+            let len = n - level;
+            // left row `level` is this level's first row; right row `du - level` its last
+            if let (Some(src), Some(dst)) = (cur.get(..w), left.get_mut(level * w..(level + 1) * w))
+            {
+                dst.copy_from_slice(src);
+            }
+            let last = (len - 1) * w;
+            let at = (n - 1 - level) * w;
+            if let (Some(src), Some(dst)) = (cur.get(last..last + w), right.get_mut(at..at + w)) {
+                dst.copy_from_slice(src);
+            }
+            for i in 0..len.saturating_sub(1) {
+                let (head, tail) = cur.split_at_mut((i + 1) * w);
+                if let (Some(a), Some(b)) = (head.get_mut(i * w..), tail.get(..w)) {
+                    for (x, &y) in a.iter_mut().zip(b) {
+                        *x = (1.0 - t) * *x + t * y;
+                    }
+                }
+            }
+        }
+        (
+            Self {
+                du: self.du,
+                dv: self.dv,
+                c: left,
+            },
+            Self {
+                du: self.du,
+                dv: self.dv,
+                c: right,
+            },
+        )
     }
 
     /// The polynomial on `[u0, u1] x [v0, v1]` (inside the square), reparametrised to
@@ -517,7 +572,36 @@ impl Bernstein2 {
     }
 }
 
-/// de Casteljau's halves of the Bernstein coefficients `c` at `t`.
+/// de Casteljau's halves of the Bernstein coefficients `c` at `t`, written into `left` and
+/// `right` (each as long as `c`), reduced in place in `cur` (its contents are replaced; passed
+/// in so one buffer serves every row). The same numbers as [`split_1d`]: each level replaces
+/// `cur[i]` by `(1 - t) cur[i] + t cur[i + 1]` walking up, so each right neighbour is still the
+/// previous level's.
+fn split_1d_into(c: &[f64], t: f64, cur: &mut Vec<f64>, left: &mut [f64], right: &mut [f64]) {
+    cur.clear();
+    cur.extend_from_slice(c);
+    let n = c.len();
+    for level in 0..n {
+        let len = n - level;
+        if let (Some(slot), Some(&first)) = (left.get_mut(level), cur.first()) {
+            *slot = first;
+        }
+        if let (Some(slot), Some(&last)) = (right.get_mut(n - 1 - level), cur.get(len - 1)) {
+            *slot = last;
+        }
+        for i in 0..len.saturating_sub(1) {
+            if let (Some(&a), Some(&b)) = (cur.get(i), cur.get(i + 1)) {
+                if let Some(x) = cur.get_mut(i) {
+                    *x = (1.0 - t) * a + t * b;
+                }
+            }
+        }
+    }
+}
+
+/// de Casteljau's halves of the Bernstein coefficients `c` at `t` (the reference
+/// [`split_1d_into`] is checked against).
+#[cfg(test)]
 fn split_1d(c: &[f64], t: f64) -> (Vec<f64>, Vec<f64>) {
     let mut left = Vec::with_capacity(c.len());
     let mut right = Vec::with_capacity(c.len());
@@ -1500,6 +1584,106 @@ mod tests {
                 "coeff {idx}: {got} vs {want} (err {})",
                 qb.err
             );
+        }
+    }
+
+    /// The product as it was written before the binomial rows were read as slices: the
+    /// reference [`Bernstein2::mul`] must match bit for bit.
+    fn mul_as_written(a: &Bernstein2, o: &Bernstein2, b: &Binomials) -> Bernstein2 {
+        let (du, dv) = (a.du + o.du, a.dv + o.dv);
+        let mut out = vec![0.0; (du + 1) * (dv + 1)];
+        let mut scaled = Vec::new();
+        for (ib, rb) in o.rows().enumerate() {
+            for (jb, &y) in rb.iter().enumerate() {
+                scaled.push(y * b.get(o.du, ib) * b.get(o.dv, jb));
+            }
+        }
+        for (ia, ra) in a.rows().enumerate() {
+            for (ja, &x) in ra.iter().enumerate() {
+                let x = x * b.get(a.du, ia) * b.get(a.dv, ja);
+                for (ib, rb) in scaled.chunks(o.dv + 1).enumerate() {
+                    let row = (ia + ib) * (dv + 1) + ja;
+                    for (slot, &y) in out[row..row + rb.len()].iter_mut().zip(rb) {
+                        *slot += x * y;
+                    }
+                }
+            }
+        }
+        for (i, row) in out.chunks_mut(dv + 1).enumerate() {
+            for (j, slot) in row.iter_mut().enumerate() {
+                *slot /= b.get(du, i) * b.get(dv, j);
+            }
+        }
+        Bernstein2::new(du, dv, out).unwrap()
+    }
+
+    /// The split in v as it was written (a new vector per de Casteljau level), and in u through
+    /// two transposes: the references the in-place splits must match bit for bit.
+    fn split_v_reference(p: &Bernstein2, t: f64) -> (Bernstein2, Bernstein2) {
+        let (mut l, mut r) = (Vec::new(), Vec::new());
+        for row in p.rows() {
+            let (a, b) = split_1d(row, t);
+            l.extend(a);
+            r.extend(b);
+        }
+        (
+            Bernstein2::new(p.du, p.dv, l).unwrap(),
+            Bernstein2::new(p.du, p.dv, r).unwrap(),
+        )
+    }
+
+    fn split_u_reference(p: &Bernstein2, t: f64) -> (Bernstein2, Bernstein2) {
+        let (l, r) = split_v_reference(&p.transpose(), t);
+        (l.transpose(), r.transpose())
+    }
+
+    fn same_bits(a: &Bernstein2, b: &Bernstein2) -> bool {
+        a.degrees() == b.degrees()
+            && a.c.len() == b.c.len()
+            && a.c
+                .iter()
+                .zip(&b.c)
+                .all(|(x, y)| x.to_bits() == y.to_bits())
+    }
+
+    #[test]
+    fn products_and_splits_are_the_reference_numbers_bit_for_bit() {
+        let b = Binomials::new();
+        let degrees = [
+            (0, 0),
+            (0, 3),
+            (1, 1),
+            (2, 5),
+            (3, 3),
+            (7, 2),
+            (12, 9),
+            (24, 31),
+        ];
+        for (n, &(du, dv)) in degrees.iter().enumerate() {
+            for seed in [0.37, -1.9, 12.25] {
+                let p = mixed(du, dv, seed + n as f64);
+                for t in [0.5, 0.25, 0.1, 1.0 / 3.0, 0.999] {
+                    let (l, r) = p.split_v(t);
+                    let (lr, rr) = split_v_reference(&p, t);
+                    assert!(
+                        same_bits(&l, &lr) && same_bits(&r, &rr),
+                        "split_v {du} {dv} {t}"
+                    );
+                    let (l, r) = p.split_u(t);
+                    let (lr, rr) = split_u_reference(&p, t);
+                    assert!(
+                        same_bits(&l, &lr) && same_bits(&r, &rr),
+                        "split_u {du} {dv} {t}"
+                    );
+                }
+                for &(eu, ev) in &degrees[..6] {
+                    let q = mixed(eu, ev, seed * 0.5 + 0.1);
+                    assert!(
+                        same_bits(&p.mul(&q, &b).unwrap(), &mul_as_written(&p, &q, &b)),
+                        "mul {du} {dv} x {eu} {ev}"
+                    );
+                }
+            }
         }
     }
 }

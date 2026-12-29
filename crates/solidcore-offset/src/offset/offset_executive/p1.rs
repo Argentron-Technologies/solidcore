@@ -3819,6 +3819,12 @@ impl OffsetExecutive {
         use crate::topology::topology_traverser::Marks;
 
         let arena_face = |face: FaceId| loopuse::notify_ref(EntityRef::Face(face));
+        // (not upstream) the face's own UV trim curves, whose parameters the pieces the
+        // boolean returns are given back ([`restore_piece_parameters`])
+        let mut originals = Vec::new();
+        for curve in curves.uv_curves.iter().flatten() {
+            originals.push(curve.copy(kernel)?);
+        }
         // The domain and planar B-reps and their 2D Boolean are made through the
         // kernel context, whose callbacks a kernel-context caller has lent to
         // `notifications.context` (upstream: the one context).
@@ -3827,7 +3833,7 @@ impl OffsetExecutive {
             Context::with_lease_returned(kernel, lent, |kernel| -> Result<Option<Brep>> {
                 let mut planar_brep = new_brep(kernel, USE_DEFAULT, USE_DEFAULT)?;
                 planar_brep.set_editing_enabled(true);
-                planar_brep.set_tolerance(1.0e-6);
+                planar_brep.set_tolerance(DOMAIN_BOOLEAN_TOL);
 
                 // get bounding box containing all pFU->Face->UVTrimCurves
                 let mut total_bbox = Extent3d::new();
@@ -4028,6 +4034,10 @@ impl OffsetExecutive {
             for curve in &mut uv_curves {
                 curve.convert_to_2d(kernel)?;
             }
+            let mut orientations = made.curve_orients;
+            for (curve, orientation) in uv_curves.iter_mut().zip(orientations.iter_mut()) {
+                restore_piece_parameters(kernel, curve, orientation, &originals)?;
+            }
             let mut loops = Vec::new();
             for &count in &made.curve_loops {
                 loops.push(
@@ -4039,7 +4049,7 @@ impl OffsetExecutive {
                 loops,
                 curves_3d: None,
                 uv_curves: Some(uv_curves),
-                orientations: made.curve_orients,
+                orientations,
                 loop_points: made.loop_points,
             };
             // Upstream every face shares the one offset surface; here each face but
@@ -5524,6 +5534,128 @@ fn insert_breaks(
                 break;
             }
         }
+    }
+    Ok(())
+}
+
+/// The tolerance of the planar B-reps of `BuildOffsetOfFaceuse`'s 2D domain boolean
+/// (cpp:3765–3928), in the face's UV parameters.
+const DOMAIN_BOOLEAN_TOL: f64 = 1.0e-6;
+
+/// Not upstream: the parameter of `point` on `original`, where it lies within
+/// [`DOMAIN_BOOLEAN_TOL`] of it.
+fn parameter_on(k: &Kernel, original: &Curve, point: Vec3) -> Result<Option<f64>> {
+    let span = original.natural_interval();
+    let solutions = original.global_point_solve(
+        k,
+        &span,
+        SolverOperation::Minimize,
+        point,
+        DOMAIN_BOOLEAN_TOL,
+        SolutionRequested::Single,
+        &crate::curve::curve::p1::GlobalPointSolveOptions::<NoObject>::default(),
+    )?;
+    match solutions.get(0) {
+        Some(s) if s.start.solution_value <= DOMAIN_BOOLEAN_TOL => Ok(Some(s.start.param(0)?)),
+        _ => Ok(None),
+    }
+}
+
+/// Not upstream: `curve`, a UV curve of a face the 2D domain boolean of
+/// `BuildOffsetOfFaceuse` returned (a face that runs past its offset surface's domain, a
+/// spindle torus's whose offset ends at a new apex before the old one), given back the
+/// parameters of the face's own UV trim curve in `originals` it is a piece of. The
+/// boolean returns its pieces with parameters of their own (a whole circle on `[0, 1]`
+/// where its edge ran over `[0, 2 pi r]`), but an offset edge's interval is its original
+/// edge's (`map_edgeuses`, and `insert_breaks`, which splits the offset edges of two faces
+/// at each other's ends by parameter). A whole rim of the face, so re-parametrised,
+/// split the face beside it at a point that is no vertex of either.
+///
+/// A piece is found from the geometry: its points at a quarter, half and three quarters
+/// lie on one original, in order one way or the other, within the boolean's tolerance;
+/// its ends then take their parameters on that original (on a closed original, the end of
+/// its interval on the piece's side), and the piece is re-parametrised linearly between
+/// them, reversed (and its orientation in the loop with it) where it runs against the
+/// original. A curve that is no piece of an original (a side of the domain box) is left.
+///
+/// # Errors
+///
+/// Those of the evaluations, the point solves and the re-parametrisations.
+fn restore_piece_parameters(
+    k: &Kernel,
+    curve: &mut Curve,
+    orientation: &mut OrientType,
+    originals: &[Curve],
+) -> Result<()> {
+    let ivl = curve.natural_interval();
+    let probes = [
+        curve.evaluate_point(k, ivl.evaluate(0.25))?,
+        curve.evaluate_point(k, ivl.evaluate(0.5))?,
+        curve.evaluate_point(k, ivl.evaluate(0.75))?,
+    ];
+    let ends = [
+        curve.evaluate_point(k, ivl.min())?,
+        curve.evaluate_point(k, ivl.max())?,
+    ];
+    for original in originals {
+        let span = original.natural_interval();
+        let mut params = [0.0_f64; 3];
+        let mut on = true;
+        for (probe, param) in probes.iter().zip(params.iter_mut()) {
+            let Some(t) = parameter_on(k, original, *probe)? else {
+                on = false;
+                break;
+            };
+            *param = t;
+        }
+        let [a, b, c] = params;
+        let forward = a < b && b < c;
+        if !on || !(forward || (a > b && b > c)) {
+            continue;
+        }
+        let (Some(mut start), Some(mut end)) = (
+            parameter_on(k, original, ends[0])?,
+            parameter_on(k, original, ends[1])?,
+        ) else {
+            continue;
+        };
+        // a closed original's one point is both ends of its interval: the end on the
+        // piece's side of its probes
+        let closed = original
+            .evaluate_point(k, span.min())?
+            .distance(original.evaluate_point(k, span.max())?)
+            <= DOMAIN_BOOLEAN_TOL;
+        if closed {
+            if forward {
+                if start > a {
+                    start = span.min();
+                }
+                if end < c {
+                    end = span.max();
+                }
+            } else {
+                if start < a {
+                    start = span.max();
+                }
+                if end > c {
+                    end = span.min();
+                }
+            }
+        }
+        if forward {
+            if start < end {
+                curve.edit_parameterization_exactly(k, &Extent1d::from_min_max(start, end))?;
+            }
+        } else if end < start {
+            curve.reverse_parameterization(k, &ivl)?;
+            curve.edit_parameterization_exactly(k, &Extent1d::from_min_max(end, start))?;
+            *orientation = match *orientation {
+                OrientType::Same => OrientType::Opposite,
+                OrientType::Opposite => OrientType::Same,
+                OrientType::Unknown => OrientType::Unknown,
+            };
+        }
+        return Ok(());
     }
     Ok(())
 }

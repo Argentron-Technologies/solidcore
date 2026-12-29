@@ -29,6 +29,14 @@ mod blend_crossing;
 mod blend_hollow;
 #[path = "../blend_overflow_first.rs"]
 mod blend_overflow_first;
+#[path = "../blend_tiny_tangent_arc.rs"]
+mod blend_tiny_tangent_arc;
+#[path = "../boolean_coincident_seam.rs"]
+mod boolean_coincident_seam;
+#[path = "../extrude_short_arc.rs"]
+mod extrude_short_arc;
+#[path = "../seam_start_interval.rs"]
+mod seam_start_interval;
 #[path = "../blend_pinched_chamfer_rail.rs"]
 mod blend_pinched_chamfer_rail;
 #[path = "../blend_room.rs"]
@@ -211,6 +219,8 @@ mod swept_volume;
 mod tangent_chain;
 #[path = "../tangent_rollover.rs"]
 mod tangent_rollover;
+#[path = "../thread_on_core.rs"]
+mod thread_on_core;
 #[path = "../trigger_matrix.rs"]
 mod trigger_matrix;
 #[path = "../trim.rs"]

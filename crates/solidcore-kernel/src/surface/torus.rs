@@ -130,6 +130,7 @@ use crate::nurbs::b_spline_surface::p2::EditNotify;
 use crate::nurbs::b_spline_surface::{
     BSplineSurface, BSplineSurfaceForm, IsoCurveOptions, SurfParamType,
 };
+use crate::nurbs::math::CPoint;
 use crate::nurbs::nurbs_crv::to_euclid;
 use crate::nurbs::nurbs_srf::copy_nurb_surface;
 use crate::surface::plane::p2::PlaneOwner;
@@ -1052,7 +1053,15 @@ impl Torus {
         // rebuild the underlying Nurb Surface: just move the Nurb Points
         let origin = self.base.position.origin();
         let z_axis = self.base.position.z_axis();
-        let mut first_vec_p_size = 0.0;
+        let offset_vec = |cp: CPoint| {
+            let euclid = to_euclid(cp);
+            Vec3::new(
+                euclid.x - origin.x,
+                euclid.y - origin.y,
+                euclid.z - origin.z,
+            )
+        };
+        let radial = |v: Vec3| v - v.dot(z_axis) * z_axis;
 
         // offset the nurb by combining a scale and a translate
         let scale = new_min_radius / old_min_radius;
@@ -1069,33 +1078,73 @@ impl Torus {
 
         // For every m_pNurb ControlPoint - make inner iteration the Sweep direction
         let (i_cnt, j_cnt) = if swap_uv { (ix.n, ix.m) } else { (ix.m, ix.n) };
+        let at = |ii: usize, jj: usize| if swap_uv { (ii, jj) } else { (jj, ii) };
+
+        // Not upstream: the net is the generator's net swept, each sweep column the first
+        // turned and stretched about the axis by one map for every row, so every point of a
+        // column moves by the same translate, (1 - scale) times the core circle's point of
+        // that column. Upstream reads the column's direction off each row's own point, which
+        // holds only for a row off the axis on the core's side: a row on the axis (the
+        // generator ending there, the pole of a torus whose tube reaches the axis) divided
+        // zero by zero, and a row past the axis (the far side of a tube that crosses it)
+        // moved the wrong way, so the net left the offset torus there and the face's pole
+        // row stayed a point where the offset has a circle. The columns' directions are
+        // read off the row farthest from the axis, and the core lies on that row's side or
+        // the other as the generator circle's centre says.
+        let mut reference = (0, 0.0);
+        for ii in 0..=i_cnt {
+            let (a, b) = at(ii, 0);
+            let size = radial(offset_vec(off_nurb.cpt(a, b)?)).length();
+            if size > reference.1 {
+                reference = (ii, size);
+            }
+        }
+        let (reference_row, reference_size) = reference;
+        if reference_size <= 0.0 {
+            return Err(SolidError::surface(
+                OP_OFFSET,
+                SurfaceFailure::Defect {
+                    why: "every point of the torus's net lies on its axis",
+                },
+            ));
+        }
+        let core_side = match self.base.gen_curve.as_ref() {
+            Some(gen) => {
+                let centre = gen_circle(Some(gen), OP_OFFSET)?.position.origin();
+                let centre = Vec3::new(
+                    centre.x - origin.x,
+                    centre.y - origin.y,
+                    centre.z - origin.z,
+                );
+                let (a, b) = at(reference_row, 0);
+                let first = radial(offset_vec(off_nurb.cpt(a, b)?));
+                if radial(centre).dot(first) < 0.0 {
+                    -1.0
+                } else {
+                    1.0
+                }
+            }
+            None => 1.0,
+        };
+        let mut moves = Vec::new();
+        for jj in 0..=j_cnt {
+            let (a, b) = at(reference_row, jj);
+            // larger in the corners, as the net's corner points are
+            let column = radial(offset_vec(off_nurb.cpt(a, b)?)) * (1.0 / reference_size);
+            moves.push(column * (core_side * trans));
+        }
+
         for ii in 0..=i_cnt {
             // move every control point on this sweep curve row
-            for jj in 0..=j_cnt {
-                // get Control Point Euclidean position
-                let (a, b) = if swap_uv { (ii, jj) } else { (jj, ii) };
+            for (jj, &translate) in moves.iter().enumerate() {
+                let (a, b) = at(ii, jj);
                 let cp = off_nurb.cpt_mut(a, b)?;
-                let euclid = to_euclid(*cp);
-
-                // get scale and move directions for this ControlPoint
-                let vec = Vec3::new(
-                    euclid.x - origin.x,
-                    euclid.y - origin.y,
-                    euclid.z - origin.z,
-                );
-                let mut vec_p = vec - vec.dot(z_axis) * z_axis;
-
-                // scale VecP so that the translates are larger in the corners
-                if jj == 0 {
-                    first_vec_p_size = vec_p.length();
-                }
-                // (upstream's operator/, not the guarded operator/=)
-                vec_p = Div::div(vec_p, first_vec_p_size);
+                let vec = offset_vec(*cp);
 
                 // move the ControlPoint
-                cp.x = (origin.x + vec.x * scale + vec_p.x * trans) * cp.w;
-                cp.y = (origin.y + vec.y * scale + vec_p.y * trans) * cp.w;
-                cp.z = (origin.z + vec.z * scale + vec_p.z * trans) * cp.w;
+                cp.x = (origin.x + vec.x * scale + translate.x) * cp.w;
+                cp.y = (origin.y + vec.y * scale + translate.y) * cp.w;
+                cp.z = (origin.z + vec.z * scale + translate.z) * cp.w;
             }
         }
         Ok(Some(off))
@@ -2654,6 +2703,83 @@ mod tests {
                                 (actual - expected).length() < 1e-9,
                                 "swap={swap}, inside_out={inside_out}, distance={distance}, uv={uv:?}: {actual:?} vs {expected:?}"
                             );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// A spindle torus (tube 4 about a core of radius 3) has generator rows past the axis
+    /// (`3 + 4 cos v < 0`) and, cut where its tube meets the axis (`cos v = -3/4`, the tip of
+    /// a revolved arc ending on the axis), a row on it. Its offset net is the offset torus
+    /// there too: each sample `S` of the source moved along its tube's radius to the offset's
+    /// minor radius, `C + (S - C) r' / r` with `C` the core point of `S`'s tube (on `S`'s side
+    /// of the axis or the other, the one `r` away), the rows past the axis and those beside the
+    /// pole included (they were moved the wrong way, and the pole row left on the axis).
+    #[test]
+    fn a_spindle_torus_offset_net_lies_on_the_offset_torus_past_and_on_the_axis() {
+        let k = Kernel::default();
+        let frame = Axis2Placement::new(
+            Vec3::new(1.0, 2.0, 0.5),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+        );
+        let pole = det::acos(-0.75).to_degrees();
+        let tip = Extent2d::from_bounds(0.0, 0.0, 360.0, pole);
+        for swap in [false, true] {
+            for inside_out in [false, true] {
+                for domain in [None, Some(&tip)] {
+                    let t = Torus::create_canonical(
+                        &k,
+                        &frame,
+                        3.0,
+                        4.0,
+                        TorusOptions {
+                            swap_uv: swap,
+                            inside_out,
+                            circle_nurb: None,
+                        },
+                        domain,
+                    )
+                    .expect("torus");
+                    let source = t.base.base();
+                    let natural = source.natural_uv_domain();
+                    for distance in [-1.0, -0.25, 0.25, 1.0] {
+                        let offset = t
+                            .create_offset_surface(&k, distance, 1e-6)
+                            .unwrap()
+                            .unwrap();
+                        for u in [0.1, 0.3, 0.5, 0.7, 0.9] {
+                            for v in [0.1, 0.3, 0.5, 0.7, 0.9, 0.99] {
+                                let uv = if swap {
+                                    natural.evaluate(v, u)
+                                } else {
+                                    natural.evaluate(u, v)
+                                };
+                                let s = source.evaluate_point(uv).unwrap();
+                                let w = s - frame.origin();
+                                let radial = w - w.dot(frame.z_axis()) * frame.z_axis();
+                                let out = radial / radial.length();
+                                let near = frame.origin() + 3.0 * out;
+                                let far = frame.origin() - 3.0 * out;
+                                let core = if ((s - near).length() - 4.0).abs()
+                                    < ((s - far).length() - 4.0).abs()
+                                {
+                                    near
+                                } else {
+                                    far
+                                };
+                                let expected = core + (s - core) * (offset.minor_radius() / 4.0);
+                                let actual = offset.base.base().evaluate_point(uv).unwrap();
+                                assert!(
+                                    ((offset.minor_radius() - 4.0).abs() - distance.abs()).abs()
+                                        < 1e-12
+                                        && (actual - expected).length() < 1e-9,
+                                    "swap={swap}, inside_out={inside_out}, tip={}, distance={distance}, uv={uv:?}: {actual:?} vs {expected:?}",
+                                    domain.is_some()
+                                );
+                            }
                         }
                     }
                 }

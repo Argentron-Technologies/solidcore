@@ -41,25 +41,6 @@ pub(crate) fn binomial(n: usize, k: usize) -> f64 {
     crate::blend::fillet_section::form::binom(n, k)
 }
 
-/// A spline to take many parts of: its net and knots are copied once, and each part copies only
-/// its own points.
-pub(crate) struct Cut(NlCurve);
-
-impl Cut {
-    /// The degree-`p` spline on `knots` and `ctrl`.
-    pub(crate) fn new(p: usize, knots: &[f64], ctrl: &[Hom]) -> Option<Cut> {
-        NlCurve::new(ctrl.iter().map(cpoint).collect(), p, knots.to_vec())
-            .ok()
-            .map(Cut)
-    }
-
-    /// The control points of its part over `[a, b]`, within its domain ([`NlCurve::extract_seg`]).
-    pub(crate) fn part(&self, a: f64, b: f64) -> Option<Vec<Hom>> {
-        let part = self.0.extract_seg(a, b).ok()?;
-        Some(part.cpts().iter().map(hom).collect())
-    }
-}
-
 /// The part of the degree-`p` spline on `knots` and `ctrl` over `[a, b]`, within its domain: its
 /// knots and control points ([`NlCurve::extract_seg`]).
 pub(crate) fn segment(
@@ -74,18 +55,50 @@ pub(crate) fn segment(
     Some((part.knots().to_vec(), part.cpts().iter().map(hom).collect()))
 }
 
-/// The control points of the part of the Bézier curve `ctrl` over `[a, b] ⊂ [0, 1]`.
+/// The control points of the part of the Bézier curve `ctrl` over `[a, b] ⊂ [0, 1]`, by de
+/// Casteljau's construction in homogeneous coordinates: the part before `b`, then that part's
+/// part after `a / b` (each a chain of convex combinations, so exact for a rational curve and
+/// stable). Asked for every chord of a spline's screen samples, it builds no curve object.
 pub(crate) fn bezier_segment(ctrl: &[Hom], a: f64, b: f64) -> Option<Vec<Hom>> {
     if !(a.is_finite() && b.is_finite() && 0.0 <= a && a < b && b <= 1.0) {
         return None;
     }
     let p = ctrl.len().checked_sub(1).filter(|p| *p > 0)?;
-    let mut knots = vec![0.0; p + 1];
-    knots.extend(std::iter::repeat_n(1.0, p + 1));
     if a == 0.0 && b == 1.0 {
         return Some(ctrl.to_vec());
     }
-    Some(segment(p, &knots, ctrl, a, b)?.1)
+    let lerp = |x: &Hom, y: &Hom, t: f64| {
+        [
+            x[0] + (y[0] - x[0]) * t,
+            x[1] + (y[1] - x[1]) * t,
+            x[2] + (y[2] - x[2]) * t,
+            x[3] + (y[3] - x[3]) * t,
+        ]
+    };
+    // The part over [0, t] (left) or [t, 1] (right) of `pts`, in place.
+    let split = |pts: &mut Vec<Hom>, t: f64, left: bool| -> Option<()> {
+        let mut tmp = pts.clone();
+        for level in 1..=p {
+            for i in 0..=p - level {
+                let (x, y) = (*tmp.get(i)?, *tmp.get(i + 1)?);
+                *tmp.get_mut(i)? = lerp(&x, &y, t);
+            }
+            if left {
+                *pts.get_mut(level)? = *tmp.first()?;
+            } else {
+                *pts.get_mut(p - level)? = *tmp.get(p - level)?;
+            }
+        }
+        Some(())
+    };
+    let mut out = ctrl.to_vec();
+    if b < 1.0 {
+        split(&mut out, b, true)?;
+    }
+    if a > 0.0 {
+        split(&mut out, a / b, false)?;
+    }
+    Some(out)
 }
 
 /// The Bézier pieces of the spline on `knots` and `ctrl` over its whole domain, each with the
@@ -215,5 +228,10 @@ impl NurbsSurface {
     /// The point at `(u, v)`.
     pub(crate) fn eval(&self, u: f64, v: f64) -> Option<Vec3> {
         self.eval.point([u, v])
+    }
+    /// The point and its first partial derivatives at `(u, v)`, from the one evaluation the
+    /// point is taken from.
+    pub(crate) fn derivs(&self, u: f64, v: f64) -> Option<(Vec3, Vec3, Vec3)> {
+        self.eval.derivs(u, v)
     }
 }

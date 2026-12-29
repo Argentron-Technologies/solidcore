@@ -48,6 +48,7 @@ mod exterior_voids;
 mod frames;
 mod reseam;
 pub(crate) mod seams;
+mod sew;
 mod slivers;
 mod touching;
 mod tracked;
@@ -370,6 +371,69 @@ impl EdgeB {
         // An arc shorter than the move, both its ends beside one line, stays as it is.
         ((start != lo || end != hi) && start < end).then_some([start, end])
     }
+
+    /// A B-spline edge whose end lies a hair off one of its curve's knots (an exporter's
+    /// rounding: the vertex projects 1.3e-12 short of a knot the file writes to 12 digits) keeps
+    /// a span of almost no length at that end, whose control points, once the curve or its trims
+    /// are cut to the edge, coincide: the kernel's spline check reads them as a cusp and as
+    /// repeated control points (`SmBSplineCurve` tests 3, 13 and 15 on the trims), and the body
+    /// fails its check. Each such end is put on the knot, as [`Self::conic_ends_on_grid`] puts an
+    /// arc's on its quarter grid: where the end moves less than a tenth of the zone tolerance and
+    /// within the edge's fit budget (bounded by the curve's largest speed, from its hodograph's
+    /// control points, times the parameter step), and its vertex stays within its budget of the
+    /// moved end. The curve and its vertices stay the same. Non-rational curves only.
+    fn spline_ends_on_knots(&self, vertices: &[Vertex]) -> Option<[f64; 2]> {
+        if self.form.is_some() {
+            return None;
+        }
+        let BCurve::Spline { knots, points } = &self.curve else { return None };
+        let [first, last] = self.vertices;
+        let n = points.len();
+        let p = knots.len().checked_sub(n + 1)?;
+        if p == 0 || first == last {
+            return None;
+        }
+        let [lo, hi] = self.interval;
+        if !(lo < hi) {
+            return None;
+        }
+        // The curve's speed is at most the largest of its hodograph's control points, each
+        // p (P_(i+1) - P_i) / (u_(i+p+1) - u_(i+1)).
+        let mut speed = 0.0_f64;
+        for i in 0..n - 1 {
+            let (a, b) = (points.get(i)?, points.get(i + 1)?);
+            let d = knots.get(i + p + 1)? - knots.get(i + 1)?;
+            if d > 0.0 {
+                speed = speed.max((p as f64 * Vec3::from(*b).dist(Vec3::from(*a)) / d).next_up());
+            }
+        }
+        if !speed.is_finite() {
+            return None;
+        }
+        let range = knots.get(p..=n)?;
+        let pole_tolerance = solidcore::geom::tol::ZONE_TOL_3D / 10.0;
+        let fit_budget = self.pcurve_tolerance.min(self.tolerance) / CHECKED_GAP_FACTOR;
+        let curve = CurveEval::new(&self.curve).ok()?;
+        let snapped = |t: f64, v: u32| -> Option<f64> {
+            let knot = range.iter().copied().min_by(|a, b| (a - t).abs().total_cmp(&(b - t).abs()))?;
+            if knot == t {
+                return None;
+            }
+            let displacement = (speed * (knot - t).abs().next_up()).next_up();
+            if !(displacement < pole_tolerance && displacement <= fit_budget) {
+                return None;
+            }
+            let vertex = vertices.get(v as usize)?;
+            let budget = vertex.tolerance / CHECKED_GAP_FACTOR;
+            (curve.point(knot)?.dist(Vec3::from(vertex.point)) <= budget).then_some(knot)
+        };
+        let (start, end) = (snapped(lo, first), snapped(hi, last));
+        if start.is_none() && end.is_none() {
+            return None;
+        }
+        let out = [start.unwrap_or(lo), end.unwrap_or(hi)];
+        (out[0] < out[1]).then_some(out)
+    }
 }
 
 /// A face's bound: a closed chain of edge uses (each an edge and whether the loop runs along
@@ -525,6 +589,8 @@ pub struct Assembly<'t> {
     /// the tolerance, moved to take the turn out ([`crate::topology::unfolded_curve`],
     /// [`crate::topology::unfolded_surface`]).
     pub(crate) points_unfolded: usize,
+    /// Spline surfaces whose control nets turned back, refined by knot insertion ([`crate::topology::refined_net`]).
+    pub(crate) nets_refined: usize,
     /// Sides of spline surfaces that collapsed to within the tolerance of a point, made exact
     /// poles ([`crate::topology::poles_within`]).
     pub(crate) poles_made_exact: usize,
@@ -582,6 +648,7 @@ impl<'t> Assembly<'t> {
             edges_turned: 0,
             splines_closed: 0,
             points_unfolded: 0,
+            nets_refined: 0,
             poles_made_exact: 0,
             raised_edges: BTreeMap::new(),
             off_a_face: 0.0,
@@ -876,6 +943,16 @@ impl<'t> Assembly<'t> {
             && let Some((unfolded, _)) = crate::topology::unfolded_surface(&before.0, self.tol)
         {
             before.0 = unfolded;
+        }
+        // A net that still turns back is refined until it does not: the same surface on a finer net.
+        if let Some((refined, _)) = crate::topology::refined_net(&surface) {
+            self.nets_refined += 1;
+            surface = refined;
+        }
+        if let Some(before) = &mut one_way
+            && let Some((refined, _)) = crate::topology::refined_net(&before.0)
+        {
+            before.0 = refined;
         }
         // A face that has the sphere's own seam, beside a hole's rim or a point it touches something
         // at, keeps the axis that seam is a meridian of (#31933).
@@ -1525,6 +1602,14 @@ impl<'t> Assembly<'t> {
         if hairpins > 0 {
             notes.push(format!("{hairpins} walls no wider than {} mm left out (an outline running out and back along itself)", self.tol));
         }
+        // A solid's shells are closed: faces whose edges and vertices are their own are sewn first
+        // ([`sew`]), their twin edges then made one below.
+        if matches!(kind, Kind::Solid | Kind::Voids) {
+            let joined = self.join_free_vertices(&shells)?;
+            if joined > 0 {
+                notes.push(format!("{joined} vertices of faces written with edges of their own joined to their neighbours' at one point"));
+            }
+        }
         let twins = self.merge_twin_edges()?;
         if twins > 0 {
             notes.push(format!("{twins} edges the file writes twice (two edges on the same vertices and one curve, each used by one face) made one"));
@@ -1584,6 +1669,12 @@ impl<'t> Assembly<'t> {
             notes.push(format!(
                 "{} spline surfaces whose ends meet within {} mm closed on themselves (their end control lines made one)",
                 self.splines_closed, self.tol
+            ));
+        }
+        if self.nets_refined > 0 {
+            notes.push(format!(
+                "{} spline surfaces whose control nets turned back on themselves refined by knot insertion (the same surfaces)",
+                self.nets_refined
             ));
         }
         if self.points_unfolded > 0 {
@@ -1656,6 +1747,8 @@ impl<'t> Assembly<'t> {
             {
                 edge.interval = interval;
                 edge.form = Some(form);
+            } else if let Some(interval) = edge.spline_ends_on_knots(&self.vertices) {
+                edge.interval = interval;
             }
         }
         // A face between two edges that run alongside each other within the tolerance is left
@@ -2384,7 +2477,9 @@ impl<'t> Assembly<'t> {
     /// Edges the file writes twice: two EDGE_CURVEs on the same two vertices and the same curve
     /// record over the same interval (equal, not near), each used by one face of the solid. The
     /// faces share one boundary, so they share one edge: the second is the first, run the way its vertices run against the first's. An edge used more than once, or one whose
-    /// twin is another curve, is left as the file has it. Returns how many.
+    /// twin is another curve, is left as the file has it. A closed edge (one vertex: a whole
+    /// circle) pairs as any other: the same vertex, curve record and interval are the same edge.
+    /// Returns how many.
     fn merge_twin_edges(&mut self) -> R<usize> {
         let mut uses: HashMap<u32, usize> = HashMap::new();
         for face in &self.faces {
@@ -2400,12 +2495,30 @@ impl<'t> Assembly<'t> {
         for (&e, &n) in &uses {
             let edge = self.edges.get(e as usize).ok_or("edge reference")?;
             let [a, b] = edge.vertices;
-            if n == 1 && a != b {
+            if n == 1 {
                 by_vertices.entry((a.min(b), a.max(b))).or_default().push(e);
             }
         }
-        let mut pairs: Vec<(u32, u32)> =
-            by_vertices.into_values().filter_map(|mut v| if let [a, b] = v.as_mut_slice() { Some((*a.min(b), *a.max(b))) } else { None }).collect();
+        // On one pair of vertices (or one vertex) a solid may have several edges (a torus's two seam
+        // circles at its one vertex): the twins are the two of them on one curve record over one
+        // interval, and a third alike leaves them all as written.
+        let mut pairs: Vec<(u32, u32)> = Vec::new();
+        for mut group in by_vertices.into_values() {
+            group.sort_unstable();
+            for (i, &a) in group.iter().enumerate() {
+                let ea = self.edges.get(a as usize).ok_or("edge reference")?;
+                let alike: Vec<u32> = group
+                    .iter()
+                    .filter(|&&b| b != a && self.edges.get(b as usize).is_some_and(|eb| eb.curve == ea.curve && eb.interval == ea.interval))
+                    .copied()
+                    .collect();
+                if let [b] = alike.as_slice()
+                    && group.iter().take(i).all(|x| x != b)
+                {
+                    pairs.push((a.min(*b), a.max(*b)));
+                }
+            }
+        }
         pairs.sort_unstable();
         // Each edge is in at most one pair, so no redirect meets another: all are applied in one pass.
         let mut redirect: HashMap<u32, (u32, bool)> = HashMap::new();
@@ -2748,11 +2861,15 @@ impl<'t> Assembly<'t> {
             for ((pc, g), &(e, _)) in l.iter_mut().zip(g).zip(es) {
                 // A use of an edge on a NURBS form runs in the form's parameter, not the curve's.
                 let on_form = self.edges.get(e as usize).is_none_or(|x| x.form.is_some());
+                // On the edge's interval as it is now: an edge end put on a knot after the face
+                // was added ([`EdgeB::spline_ends_on_knots`]) has its pcurve cut with it (the same
+                // pcurve over less, or more by the end's hair).
                 if pc.is_none()
                     && !on_form
                     && let Some(c) = g
+                    && let Some(c) = self.edges.get(e as usize).and_then(|x| on_interval(c, x.interval))
                 {
-                    *pc = Some(c.clone());
+                    *pc = Some(c);
                     took_given = true;
                 }
             }
@@ -3540,6 +3657,45 @@ fn gap_samples(curve: &BCurve, [t0, t1]: [f64; 2], on_plane: bool) -> Vec<f64> {
         }));
     }
     ts
+}
+
+/// The B-spline pcurve `c` on `interval`: cut to it where it lies within the pcurve's range,
+/// otherwise its knots moved by the affine change of parameter
+/// from its own range to `interval` (exact for a B-spline: the same curve, its parameter moved),
+/// for a pcurve made on its edge's interval before an end of that interval moved by a hair
+/// ([`EdgeB::spline_ends_on_knots`]); the reader checks it against the edge as any pcurve.
+/// `None` for a pcurve with no positive range or an empty `interval`.
+fn on_interval(c: &Curve2, interval: [f64; 2]) -> Option<Curve2> {
+    let knots = match c {
+        Curve2::Spline { knots, .. } | Curve2::RationalSpline { knots, .. } => knots,
+    };
+    let (&a, &b) = (knots.first()?, knots.last()?);
+    let [s, t] = interval;
+    if (a, b) == (s, t) {
+        return Some(c.clone());
+    }
+    if !(a < b && s < t) {
+        return None;
+    }
+    // Within its range, cut (a span the end moved past leaves with it).
+    if a <= s && t <= b {
+        return solidcore_ops::pcurve::cut(c, interval);
+    }
+    let map = |x: f64| {
+        if x == a {
+            s
+        } else if x == b {
+            t
+        } else {
+            s + (x - a) * ((t - s) / (b - a))
+        }
+    };
+    Some(match c {
+        Curve2::Spline { knots, points } => Curve2::Spline { knots: knots.iter().copied().map(map).collect(), points: points.clone() },
+        Curve2::RationalSpline { knots, homogeneous } => {
+            Curve2::RationalSpline { knots: knots.iter().copied().map(map).collect(), homogeneous: homogeneous.clone() }
+        }
+    })
 }
 
 /// A spline surface's parameter box: its knot ranges.

@@ -42,6 +42,7 @@ use super::tay::{
 };
 use crate::error::blend::{BlendFailure, SectionDegeneracy, SectionInput, SectionLimit};
 use crate::error::{Result, SolidError};
+use crate::geom::content::{Content, Digest};
 use crate::geom::extent1d::Extent1d;
 use crate::intersect::surface_intersector::p1::TsectPnt;
 use crate::kernel::{Counted, Kernel};
@@ -1373,7 +1374,20 @@ impl NetForm {
 
 /// What [`GnSectionFsg::certify`] gives: the stations, the largest bound, the number of spans, the
 /// span certifications made and spans halved, and whether every span was proved with room.
-type CertifiedSpans = (Vec<GnStation>, f64, usize, [usize; 2], bool);
+type CertifiedSpans = crate::blend::repeats::Certified;
+
+/// What [`GnSectionFsg::certify`] is asked with, besides the section and the kernel.
+struct CertifyAsked<'a> {
+    faces: [&'a Surface; 2],
+    center: &'a BSplineCurve,
+    stations: &'a [GnStation],
+    /// The two offsets, the two sides and the tolerance.
+    numbers: [f64; 5],
+    tr: Trunc,
+    equal_area: bool,
+    law: Option<&'a GnLaw<'a>>,
+    net_law: bool,
+}
 
 impl GnSectionFsg {
     /// `SmGnSectionFSG(lOrder, dThumbweight)`.
@@ -2076,19 +2090,37 @@ impl GnSectionFsg {
 
         // the certificate
         let mut pieces = 0;
-        let certified = self.certify(
-            k,
+        // (not upstream) the same certificate again in one blend is the one made before
+        let asked = CertifyAsked {
             faces,
-            leader,
-            stations,
-            r,
-            side,
+            center: leader,
+            stations: &stations,
+            numbers: [r[0], r[1], side[0], side[1], tol],
             tr,
-            tol,
             equal_area,
-            gn_law,
-            law_round.is_some(),
+            law: gn_law,
+            net_law: law_round.is_some(),
+        };
+        let certified = crate::blend::repeats::certified_or(
+            k,
+            |d| self.certify_content(d, &asked),
             &mut pieces,
+            |pieces| {
+                self.certify(
+                    k,
+                    faces,
+                    leader,
+                    stations.clone(),
+                    r,
+                    side,
+                    tr,
+                    tol,
+                    equal_area,
+                    gn_law,
+                    law_round.is_some(),
+                    pieces,
+                )
+            },
         );
         self.pieces = pieces;
         let (mut stations, bound, spans, [certifications, halvings], with_room) = certified?;
@@ -2358,6 +2390,89 @@ impl GnSectionFsg {
         }
         blend.def.proved_with_room = self.proved_with_room && !blend.is_uncertified();
         Ok(Some((Surface::from(blend), new_center)))
+    }
+
+    /// Not upstream: writes everything [`Self::certify`] reads besides the kernel's inputs into
+    /// `d` ([`crate::blend::repeats`]). `None`, no digest, for a law other than the shared
+    /// profile's and a face with no digest of its own.
+    fn certify_content(&self, d: &mut Digest, asked: &CertifyAsked<'_>) -> Option<()> {
+        let CertifyAsked {
+            faces,
+            center,
+            stations,
+            numbers,
+            tr,
+            equal_area,
+            law,
+            net_law,
+        } = *asked;
+        let Self {
+            order,
+            thumbweight,
+            certified_bound: _,
+            certified_spans: _,
+            proved_with_room: _,
+            certifications: _,
+            halvings: _,
+            halving_budget,
+            pieces: _,
+            short,
+            arcs: _,
+        } = *self;
+        d.usize(order);
+        d.f64(thumbweight);
+        d.usize(halving_budget);
+        d.bool(short.is_some());
+        d.usize(short.unwrap_or(0));
+        for face in faces {
+            face.content(d)?;
+            // the zone of the face it reaches, which its content leaves out
+            let zone = face.owner_zone_tol_3d();
+            d.bool(zone.is_some());
+            d.f64(zone.unwrap_or(0.0));
+        }
+        center.content(d)?;
+        d.f64s(&numbers);
+        d.bool(equal_area);
+        d.bool(net_law);
+        match law {
+            None => d.bool(false),
+            Some(GnLaw::SharedProfile(shared)) => {
+                d.bool(true);
+                let _ = std::fmt::write(d, format_args!("{shared:?}"));
+            }
+            Some(_) => return None,
+        }
+        let _ = std::fmt::write(d, format_args!("{tr:?}"));
+        d.usize(stations.len());
+        for station in stations {
+            let GnStation {
+                s,
+                x,
+                f,
+                v,
+                w,
+                wds,
+                steps,
+                before,
+                sided,
+                xl,
+                fl,
+                vl,
+                wdsl,
+            } = station;
+            d.f64s(&[*s, *w, *wds, *wdsl]);
+            d.usize(*steps as usize);
+            d.hashed(before);
+            d.bool(*sided);
+            let vectors = f.iter().chain([v]).chain(fl).chain([vl]);
+            for series in x.iter().chain(xl).chain(vectors.flat_map(|v| v.a.iter())) {
+                for row in &series.c {
+                    d.f64s(row);
+                }
+            }
+        }
+        Some(())
     }
 
     /// The certificate block of `Build`: a station wherever a foot crosses a knot line of

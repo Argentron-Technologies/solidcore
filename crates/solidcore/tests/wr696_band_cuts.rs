@@ -502,6 +502,47 @@ fn rounds_that_overlap_are_sized_from_the_bands_beside_each() {
     }
 }
 
+/// (not upstream) As [`rounds_that_overlap_are_sized_from_the_bands_beside_each`], for chamfers of
+/// round holes: 2.5 wide on holes 4 apart, they meet at 2. A hole's wall is no plane, so the bands
+/// are searched as a ball's, between near ones only.
+#[test]
+fn chamfers_that_overlap_are_sized_from_the_bands_beside_each() {
+    for n in [4_u32, 8] {
+        let side = 8.0 * f64::from(n);
+        let mut k = kernel();
+        let mut b = create_box(&mut k, Point3::ZERO, side, side, 10.0).unwrap();
+        let mut rims = Vec::new();
+        for i in 0..n {
+            for j in 0..n {
+                let (x, y) = (8.0 * f64::from(i) + 4.0, 8.0 * f64::from(j) + 4.0);
+                let hole = create_cylinder(&mut k, Point3::new(x, y, -1.0), 2.0, 12.0).unwrap();
+                b = boolean_difference(&mut k, b, hole).unwrap();
+                rims.push(Point3::new(x + 2.0, y, 10.0));
+            }
+        }
+        let edges: Vec<EdgeId> = rims.iter().map(|&q| pick(&k, &b, q)).collect();
+        k.work_counters.reset();
+        let mut session = FilletSession::new(&mut k, &mut b).unwrap();
+        session
+            .prepare_constant_radius_edges(&mut k, &edges, 2.5, 0, 2, 0.0)
+            .unwrap();
+        assert!(session.do_fillet(&mut k).is_err(), "{n} x {n}: built");
+        let reason = session.error_info().no_room_reason();
+        assert_eq!(reason, Some(NoRoomReason::BandsOverlap));
+        let size = session.fit_size().expect("a fit size").size;
+        drop(session);
+        let searched = k.work_counters.band_meet_searches();
+        let edges = u64::from(n * n);
+        eprintln!("{n} x {n} holes: fit {size}, {searched} pairs searched");
+        assert!((size - 2.0).abs() <= 0.02, "{n} x {n}: fit {size}");
+        assert!(searched > 0, "{n} x {n}: no pair was searched");
+        assert!(
+            searched <= 25 * edges,
+            "{n} x {n}: {searched} pairs searched, over 25 for each of the {edges} edges"
+        );
+    }
+}
+
 /// The kernel, with its work counts of the blend alone, after the rims of the plate of
 /// [`rounds_of_many_rim_edges_take_work_in_step_with_the_edges`] are rounded `r`: the volume
 /// checked, or the refusal.

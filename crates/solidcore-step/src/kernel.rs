@@ -261,13 +261,17 @@ pub(crate) fn restart_curve(curve: &Curve, start: f64) -> Result<Curve, Error> {
     c::record_curve(restarted).map_err(|e| e.to_string())
 }
 
-/// A surface record ready to evaluate.
-pub(crate) struct SurfaceEval(k::SurfaceEval);
+/// A surface record ready to evaluate, with the search grid its projections start from when
+/// they have no hint ([`Starts`]): evaluated on the first such projection and kept for the
+/// rest. [`k::SurfaceEval::project`] builds the grid afresh for each point (up to
+/// `uv::MAX_STARTS` surface evaluations), which a reader projecting every boundary sample of a
+/// face paid for each sample: four fifths of an assembly's read.
+pub(crate) struct SurfaceEval(k::SurfaceEval, Starts);
 
 impl SurfaceEval {
     pub(crate) fn new(surface: &Surface) -> Result<Self, Error> {
         let surface = c::surface(surface).map_err(|e| e.to_string())?;
-        k::SurfaceEval::new(&surface).map(SurfaceEval).map_err(|e| e.to_string())
+        k::SurfaceEval::new(&surface).map(|e| SurfaceEval(e, Starts::default())).map_err(|e| e.to_string())
     }
     pub(crate) fn point(&self, uv: [f64; 2]) -> Option<Vec3> {
         self.0.point(uv).map(c::record_vec3)
@@ -285,7 +289,7 @@ impl SurfaceEval {
         self.0.domain()
     }
     pub(crate) fn project(&self, p: Vec3, near: Option<[f64; 2]>, accept: f64) -> Option<[f64; 2]> {
-        self.0.project(c::vec3(p), near, accept)
+        self.0.project_with(&self.1, c::vec3(p), near, accept)
     }
     pub(crate) fn project_with(&self, starts: &Starts, p: Vec3, near: Option<[f64; 2]>, accept: f64) -> Option<[f64; 2]> {
         self.0.project_with(starts, c::vec3(p), near, accept)

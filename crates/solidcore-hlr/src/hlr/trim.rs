@@ -546,8 +546,30 @@ fn decode(e: u64) -> Option<(usize, usize)> {
     ))
 }
 
+/// Whether a segment from `a` to `b` crosses the line at `x`, taken a hair past `x` (a vertex at
+/// `x` counts as below it): the half-open rule that counts a boundary passing through a vertex on
+/// the line once and one touching it there twice or not at all.
 fn spans(x: f64, a: f64, b: f64) -> bool {
     (a <= x && x < b) || (b <= x && x < a)
+}
+
+/// Where the segment `a`-`b`, which spans `x` in coordinate `k` (0 for u, 1 for v), meets the
+/// line there: its other coordinate, an end's own to the bit when the line passes through that
+/// end, so that a crossing on a vertex is found on it (the interpolation `a + (b - a) * 1` does
+/// not always round back to `b`).
+fn crossing(x: f64, a: [f64; 2], b: [f64; 2], k: usize) -> f64 {
+    let (ak, bk, ao, bo) = if k == 0 {
+        (a[0], b[0], a[1], b[1])
+    } else {
+        (a[1], b[1], a[0], b[0])
+    };
+    if x == ak {
+        ao
+    } else if x == bk {
+        bo
+    } else {
+        ao + (bo - ao) * (x - ak) / (bk - ak)
+    }
 }
 
 /// `None` only past [`code`]'s range, more segments than memory can hold.
@@ -584,7 +606,7 @@ fn index(segs: &Runs<[f64; 2]>, period: [Option<f64>; 2], r: [f64; 2]) -> Option
     let (mut v0, mut v1, mut span_sum, mut non_horiz) = (f64::MAX, f64::MIN, 0.0f64, 0usize);
     for (_, _, a, b) in shifted() {
         if spans(r[0], a[0], b[0]) {
-            vcross.push(a[1] + (b[1] - a[1]) * (r[0] - a[0]) / (b[0] - a[0]));
+            vcross.push(crossing(r[0], a, b, 0));
         }
         // Horizontal rims still cross the vertical leg. Keep only their crossings,
         // since they cannot cross the horizontal leg or appear in a v-bucket.
@@ -695,6 +717,67 @@ fn lift(x: f64, near: f64, p: Option<f64>) -> f64 {
     }
 }
 
+/// Samples a second difference is measured on, per piece of a spline edge.
+const SAG_PROBES: usize = 8;
+
+/// The chord sag a face's spline edges are sampled for: 1e-7 of the face's size (the box of its
+/// edges' points at their breaks and of its splines' control points, which hold them), the share
+/// of a face's size the boundary tolerance of visibility already allows on its own
+/// (`classify_point_counted`: twice the chord error plus 1e-7 of the face). `None` for a face of
+/// no size.
+fn spline_sag_target(face: &Face, edges: &[C3]) -> Option<f64> {
+    let mut pts: Vec<Vec3> = Vec::new();
+    for u in uses(face) {
+        let Some(c) = edges.get(u.edge as usize) else {
+            continue;
+        };
+        pts.extend(c.breaks().into_iter().map(|t| c.at(t)));
+        if let C3::Spline { points, .. } = c {
+            pts.extend(points.iter().filter_map(super::spline::project));
+        }
+    }
+    let mut it = pts.into_iter();
+    let first = it.next()?;
+    let (lo, hi) = it.fold((first, first), |(lo, hi), p| (lo.min(p), hi.max(p)));
+    let size = (hi - lo).len();
+    (size > 0. && size.is_finite()).then_some(1e-7 * size)
+}
+
+/// How many uniform samples one piece `[t0, t1]` of a spline edge takes for chords within `sag`
+/// of it, at most `per_break`: a chord of parameter length h sags h² |C''| / 8, and |C''| on the
+/// piece (a polynomial of low degree between its knots) is measured by the second differences of
+/// [`SAG_PROBES`] + 1 points, its largest taken twice for the parts between the probes. The
+/// samples a piece then takes are as many as its curvature needs, not `per_break` for a piece of
+/// any size: a thread's helix in thousands of pieces kept a quarter of a million chords per edge.
+/// The chords' sag is still measured where they are made (`chord_error`).
+fn spline_piece_samples(c: &C3, [t0, t1]: [f64; 2], sag: f64, per_break: usize) -> usize {
+    let k = SAG_PROBES;
+    let pts: Vec<Vec3> = (0..=k)
+        .map(|i| c.at(t0 + (t1 - t0) * i as f64 / k as f64))
+        .collect();
+    // Across the chord only: a change of speed along it moves no point off it.
+    let second = pts
+        .windows(3)
+        .filter_map(|w| {
+            let (a, m, b) = (*w.first()?, *w.get(1)?, *w.get(2)?);
+            let dd = a - m * 2. + b;
+            Some(match (b - a).normalized() {
+                Some(t) => (dd - t * dd.dot(t)).len(),
+                None => dd.len(),
+            })
+        })
+        .fold(0f64, f64::max);
+    // With n chords on the piece the probes' spacing is k / n chords: sag = (k / n)² D / 8.
+    let n = (k as f64 * (2. * second / (8. * sag)).sqrt()).ceil();
+    if n.is_finite() && n >= 1. {
+        (n as usize).min(per_break)
+    } else if n.is_finite() {
+        1
+    } else {
+        per_break
+    }
+}
+
 pub(crate) fn build(face: &Face, edges: &[C3], surface: &S3, per_break: usize) -> Trim {
     let period = surface.periods();
     let mut segs = Runs::new();
@@ -715,6 +798,7 @@ pub(crate) fn build(face: &Face, edges: &[C3], surface: &S3, per_break: usize) -
     let mut area_v = 0.; // loop integral of u dv
     let mut wraps = [false; 2];
     let mut unsupported = None;
+    let sag_target = spline_sag_target(face, edges);
     for lp in &face.loops {
         // A vertex loop (a pole) bounds nothing in the chart.
         let Loop::Edges { edges: lp } = lp else {
@@ -730,12 +814,20 @@ pub(crate) fn build(face: &Face, edges: &[C3], surface: &S3, per_break: usize) -
             let is_seam = counts.get(&u.edge).copied().unwrap_or(0) > 1;
             let mut ts = Vec::new();
             let b = c.breaks();
+            // A line or a circular arc is kept as itself ([`Exact`]); another curve keeps every chord.
+            let kept = Exact::of(chords.len(), c, &b, per_break, u.forward);
+            let is_exact = kept.is_some();
+            // A spline kept as a chain of chords is sampled as its pieces' curvature needs.
+            let target = sag_target.filter(|_| !is_exact && matches!(c, C3::Spline { .. }));
             for w in b.windows(2) {
                 let (Some(t0), Some(t1)) = (w.first(), w.get(1)) else {
                     continue;
                 };
-                for i in 0..per_break {
-                    ts.push(t0 + (t1 - t0) * i as f64 / per_break as f64);
+                let n = target.map_or(per_break, |sag| {
+                    spline_piece_samples(c, [*t0, *t1], sag, per_break)
+                });
+                for i in 0..n {
+                    ts.push(t0 + (t1 - t0) * i as f64 / n as f64);
                 }
             }
             if let Some(last) = b.last() {
@@ -744,9 +836,6 @@ pub(crate) fn build(face: &Face, edges: &[C3], surface: &S3, per_break: usize) -
             if !u.forward {
                 ts.reverse();
             }
-            // A line or a circular arc is kept as itself ([`Exact`]); another curve keeps every chord.
-            let kept = Exact::of(chords.len(), c, &b, per_break, u.forward);
-            let is_exact = kept.is_some();
             exact.extend(kept);
             let from = pts.len();
             let mut prev3: Option<(f64, Vec3)> = None;
@@ -1009,6 +1098,14 @@ impl Trim {
 
     /// Whether chart point `uv` lies inside the face; `None` when the trim is unsupported.
     /// Parity of boundary crossings on the path q -> (r.u, q.v) -> r to the inside point r.
+    ///
+    /// Both legs take their line a hair past it ([`spans`]): the horizontal one at q.v + e2, the
+    /// vertical one at r.u + e1, with e1 vanishing beside e2, a symbolic perturbation in the
+    /// manner of Edelsbrunner and Mücke's simulation of simplicity (ACM Trans. Graph. 9(1), 1990).
+    /// The corner is then (r.u + e1, q.v + e2), on no vertex, and every crossing is on one leg
+    /// only. A crossing the vertical leg finds exactly at q.v lies below that corner. One the
+    /// horizontal leg finds exactly at r.u lies right of it where the segment leans right going
+    /// up (its u grows with v), left of it otherwise.
     pub fn contains(&self, uv: [f64; 2]) -> Option<bool> {
         if self.unsupported.is_some() {
             return None;
@@ -1040,8 +1137,15 @@ impl Trim {
                 };
                 let (a, b) = ([a[0] + dx, a[1] + dy], [b[0] + dx, b[1] + dy]);
                 if spans(q[1], a[1], b[1]) {
-                    let u = a[0] + (b[0] - a[0]) * (q[1] - a[1]) / (b[1] - a[1]);
-                    if u > ulo && u <= uhi {
+                    let u = crossing(q[1], a, b, 1);
+                    let on_leg = if u == r[0] {
+                        // On the corner: on the leg when on q's side of it.
+                        let right = (b[0] - a[0]) * (b[1] - a[1]) > 0.;
+                        right == (q[0] > r[0])
+                    } else {
+                        u > ulo && u <= uhi
+                    };
+                    if on_leg {
                         crossings += 1;
                     }
                 }
@@ -1126,7 +1230,7 @@ impl Trim {
 
 #[cfg(test)]
 mod tests {
-    use super::{index, straighten, Exact, Runs};
+    use super::{index, straighten, Exact, Runs, Trim};
     use crate::hlr::curve::C3;
     use crate::math::Vec3;
 
@@ -1182,6 +1286,73 @@ mod tests {
             runs.close_run();
         }
         runs
+    }
+
+    /// A trim of the closed loops `loops` in a chart without periods, with inside point `inside`.
+    fn trim_of(loops: &[&[[f64; 2]]], inside: [f64; 2]) -> Trim {
+        let mut uv = Runs::new();
+        for lp in loops {
+            uv.points.extend(lp.iter().copied());
+            uv.points.extend(lp.first().copied());
+            uv.close_run();
+        }
+        let index = index(&uv, [None, None], inside);
+        Trim {
+            uv,
+            period: [None, None],
+            inside: Some(inside),
+            chords: Vec::new(),
+            exact: Vec::new(),
+            pieces: Vec::new(),
+            chord_error: 0.,
+            lo: Vec3::new(0., 0., 0.),
+            hi: Vec3::new(0., 0., 0.),
+            unsupported: None,
+            index,
+            grid: None,
+        }
+    }
+
+    /// The parity path q -> (r.u, q.v) -> r turns its corner on a vertex of the boundary when a
+    /// hole's lowest point stands right above the inside point r and q is level with it: a hole
+    /// on a symmetric part, seen along its silhouette. The face around the hole is inside on
+    /// both sides of the vertex, and the hole is out. The vertices are where a sum of their
+    /// neighbours' differences does not round back to them (0.1 + (0.3 - 0.1) is not 0.3).
+    #[test]
+    fn a_parity_path_turning_on_a_vertex_keeps_its_parity() {
+        let square: &[[f64; 2]] = &[[0., 0.], [1., 0.], [1., 1.], [0., 1.]];
+        // A hole pointing down to (0.3, 0.7), the inside point below it.
+        let down: &[[f64; 2]] = &[[0.3, 0.7], [0.1, 0.9], [0.5, 0.9]];
+        let trim = trim_of(&[square, down], [0.3, 0.2]);
+        for q in [
+            [0.2, 0.7],
+            [0.45, 0.7],
+            [0.9, 0.7],
+            [0.05, 0.7],
+            [0.3, 0.95],
+            [0.3, 0.5],
+        ] {
+            assert_eq!(trim.contains(q), Some(true), "{q:?}");
+        }
+        for q in [[0.3, 0.8], [0.2, 0.85], [0.4, 0.85]] {
+            assert_eq!(trim.contains(q), Some(false), "{q:?}");
+        }
+        // A hole pointing up to (0.3, 0.3), the inside point above it.
+        let up: &[[f64; 2]] = &[[0.3, 0.3], [0.5, 0.1], [0.1, 0.1]];
+        let trim = trim_of(&[square, up], [0.3, 0.8]);
+        for q in [
+            [0.2, 0.3],
+            [0.45, 0.3],
+            [0.9, 0.3],
+            [0.05, 0.3],
+            [0.3, 0.05],
+            [0.3, 0.5],
+        ] {
+            assert_eq!(trim.contains(q), Some(true), "{q:?}");
+        }
+        for q in [[0.3, 0.2], [0.2, 0.15], [0.4, 0.15]] {
+            assert_eq!(trim.contains(q), Some(false), "{q:?}");
+        }
     }
 
     #[test]

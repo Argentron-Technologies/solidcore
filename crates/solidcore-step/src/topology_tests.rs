@@ -4699,6 +4699,197 @@ fn a_sector_whose_round_side_starts_a_sliver_off_its_quarter_line_reads_and_chec
     }
 }
 
+/// A quarter disk (and a quarter of an elliptic disk) whose arc starts and ends a hair past the
+/// quarter lines (1.6e-12 rad: the rounding OCCT leaves in an arc it writes) is read with the
+/// arc's ends on the grid: its form is clipped at its knots, not a hair past them, so neither the
+/// edge nor its trim on the plane carries a span of no length (a cusp and coincident control
+/// points to the spline check), and the sheet passes the body check. Its vertices stay where the
+/// file puts them.
+#[test]
+fn an_arc_a_hair_past_its_quarter_lines_keeps_no_empty_span_and_checks_cleanly() {
+    use std::f64::consts::{FRAC_PI_2, FRAC_PI_4};
+    let center = [0.134_391_881_162, 42.0, -234.499_631_401_7];
+    // A circle of radius 5.5, and an ellipse of radii 5.5 and 3.
+    for (eps, [radius, minor]) in [(1.6e-12, [5.5, 5.5]), (-1.6e-12, [5.5, 5.5]), (1.6e-12, [5.5, 3.0]), (-1.6e-12, [5.5, 3.0])] {
+        let (a0, a1) = (-eps, FRAC_PI_2 + eps);
+        let mut w = W::default();
+        let at = |a: f64| [center[0] + radius * det::cos(a), center[1] + minor * det::sin(a), center[2]];
+        let (p0, p1) = (at(a0), at(a1));
+        let (vc, v0, v1) = (w.vertex(center), w.vertex(p0), w.vertex(p1));
+        let curve = if minor == radius {
+            w.circle(center, [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], radius)
+        } else {
+            let a = w.axis(center, [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+            w.add(format!("ELLIPSE('',#{a},{},{})", real(radius), real(minor)))
+        };
+        let arc = w.add(format!("EDGE_CURVE('',#{v0},#{v1},#{curve},.T.)"));
+        let out = w.line_edge((vc, center), (v0, p0), true, radius);
+        let back = w.line_edge((v1, p1), (vc, center), true, minor);
+        let uses = [w.oe(out, true), w.oe(arc, true), w.oe(back, true)];
+        let bound = w.bound(&uses, true, true);
+        let plane = w.plane(center, [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+        let face = w.face(&[bound], plane, true);
+        let open = w.add(format!("OPEN_SHELL('',(#{face}))"));
+        let model = w.add(format!("SHELL_BASED_SURFACE_MODEL('quarter',(#{open}))"));
+        let quarter = one_solid(&w.file_with_uncertainty(&[model], 1e-7));
+
+        assert!(quarter.sheet);
+        assert_eq!(counts(&quarter.brep), [1, 1, 1, 3, 3]);
+        let (body, _) = solidcore_ops::body::Body::from_record(&quarter.brep, false).unwrap();
+        let report = body.check(solidcore_ops::check::CheckLevel::Basic).unwrap();
+        assert!(report.is_valid(), "eps {eps:e}: {report}");
+        // The form's interval ends on its knots: no span of no length at either end.
+        let arc = quarter.brep.edges.iter().find(|e| e.nurbs.is_some()).unwrap();
+        let Some(solidcore_record::brep::Curve::RationalSpline { knots, .. }) = &arc.nurbs else { panic!("a rational form") };
+        assert!(arc.interval.iter().all(|t| knots.contains(t)), "eps {eps:e}: {:?} on {knots:?}", arc.interval);
+        let mass = body.mass_properties(1e-10).unwrap();
+        assert!((mass.area - FRAC_PI_4 * radius * minor).abs() < 1e-9, "eps {eps:e}: {}", mass.area);
+    }
+}
+
+/// A planar sheet bounded by a cubic B-spline with a double knot at 0.5, split into two edges at
+/// a vertex placed `d` short of that knot (an exporter's rounding: the file writes the knot to 12
+/// digits, the vertex projects 8.7e-12 off it), and the chord closing it. Unsnapped, the second
+/// edge keeps the span from 0.5 - d to 0.5, of no length: its curve and trim cut to the edge have
+/// coincident control points, which `SmBSplineCurve` reads as a cusp. Each edge end that lies so
+/// near a knot is read on it (`EdgeB::spline_ends_on_knots`): both edges meet exactly at the knot,
+/// the body checks valid, and its area is the closed form's (the area under the cubic, by
+/// Gauss-Legendre on each of its two spans, against the chord on y = 0).
+#[test]
+fn a_spline_edge_ending_a_hair_short_of_a_knot_is_read_on_the_knot() {
+    use solidcore_record::brep::Curve as RCurve;
+    let knots = [0.0, 0.0, 0.0, 0.0, 0.5, 0.5, 1.0, 1.0, 1.0, 1.0];
+    let poles: [[f64; 3]; 6] = [[0.0, 0.0, 0.0], [1.0, 1.5, 0.0], [2.0, 2.2, 0.0], [3.0, 2.2, 0.0], [4.0, 1.5, 0.0], [5.0, 0.0, 0.0]];
+    let record_curve = RCurve::Spline { knots: knots.to_vec(), points: poles.to_vec() };
+    let eval = crate::kernel::CurveEval::new(&record_curve).unwrap();
+    let at = |t: f64| eval.point(t).unwrap();
+    for d in [8.7e-12, -8.7e-12] {
+        let mut w = W::default();
+        let mid = at(0.5 - d);
+        let (v0, vm, v1) = (w.vertex(poles[0]), w.vertex([mid.x, mid.y, mid.z]), w.vertex(poles[5]));
+        let ids: Vec<u64> = poles.iter().map(|&p| w.pt(p)).collect();
+        let c = w.add(format!("B_SPLINE_CURVE_WITH_KNOTS('',3,({}),.UNSPECIFIED.,.F.,.F.,(4,2,4),(0.,0.5,1.),.UNSPECIFIED.)", list(&ids)));
+        let first = w.add(format!("EDGE_CURVE('',#{v0},#{vm},#{c},.T.)"));
+        let second = w.add(format!("EDGE_CURVE('',#{vm},#{v1},#{c},.T.)"));
+        let chord = w.line_edge((v1, poles[5]), (v0, poles[0]), true, 5.0);
+        let uses = [w.oe(first, true), w.oe(second, true), w.oe(chord, true)];
+        let bound = w.bound(&uses, true, true);
+        let plane = w.plane([0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+        let face = w.face(&[bound], plane, false);
+        let open = w.add(format!("OPEN_SHELL('',(#{face}))"));
+        let model = w.add(format!("SHELL_BASED_SURFACE_MODEL('hump',(#{open}))"));
+        let hump = one_solid(&w.file_with_uncertainty(&[model], 1e-7));
+
+        assert!(hump.sheet);
+        let splines: Vec<_> = hump.brep.edges.iter().filter(|e| matches!(e.curve, RCurve::Spline { .. })).collect();
+        assert_eq!(splines.len(), 2, "d {d:e}");
+        assert!(splines.iter().all(|e| e.interval.contains(&0.5)), "d {d:e}: {:?}", splines.iter().map(|e| e.interval).collect::<Vec<_>>());
+        let (body, _) = solidcore_ops::body::Body::from_record(&hump.brep, false).unwrap();
+        let report = body.check(solidcore_ops::check::CheckLevel::Basic).unwrap();
+        assert!(report.is_valid(), "d {d:e}: {report}");
+        // Green: the area under the curve, -integral of y dx along it, by five-point Gauss on each
+        // span (exact for the degree-5 integrand y x').
+        let gauss = [
+            (0.0, 128.0 / 225.0),
+            (-0.538_469_310_105_683_1, 0.478_628_670_499_366_5),
+            (0.538_469_310_105_683_1, 0.478_628_670_499_366_5),
+            (-0.906_179_845_938_664, 0.236_926_885_056_189_1),
+            (0.906_179_845_938_664, 0.236_926_885_056_189_1),
+        ];
+        let mut area = 0.0;
+        for [a, b] in [[0.0, 0.5], [0.5, 1.0]] {
+            for (x, wt) in gauss {
+                let t = 0.5 * (a + b) + 0.5 * (b - a) * x;
+                let h = 1e-6;
+                let dx = (at(t + h).x - at(t - h).x) / (2.0 * h);
+                area += 0.5 * (b - a) * wt * at(t).y * dx;
+            }
+        }
+        let mass = body.mass_properties(1e-10).unwrap();
+        assert!((mass.area - area).abs() < 1e-6, "d {d:e}: {} against {area}", mass.area);
+    }
+}
+
+/// The reader's surface evaluator keeps the grid its unhinted projections start from
+/// (`kernel::SurfaceEval`, one `Starts` per surface) instead of evaluating it afresh for each
+/// point: on a curved biquadratic patch, every point projected through it, one after another
+/// with the grid kept, has the parameters the kernel's own projection with a fresh grid gives, to
+/// the bit, and lies on the patch where it was sampled (within 1e-9 in each parameter).
+#[test]
+fn a_kept_projection_grid_projects_as_a_fresh_one() {
+    let points: Vec<Vec<V>> = (0..3)
+        .map(|i| (0..3).map(|j| [10.0 * i as f64, 8.0 * j as f64, if i == 1 && j == 1 { 6.0 } else { 0.5 * (i + j) as f64 }]).collect())
+        .collect();
+    let knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+    let surface = BSurface::Spline { u_knots: knots.clone(), v_knots: knots, points };
+    let kept = crate::kernel::SurfaceEval::new(&surface).unwrap();
+    let fresh = solidcore::eval::SurfaceEval::new(&solidcore_convert::surface(&surface).unwrap()).unwrap();
+    for i in 0..=12 {
+        for j in 0..=9 {
+            let (u, v) = (i as f64 / 12.0, j as f64 / 9.0);
+            let p = kept.point([u, v]).unwrap();
+            let uv = kept.project(p, None, 1e-9).unwrap();
+            assert_eq!(Some(uv), fresh.project(solidcore_convert::vec3(p), None, 1e-9), "at ({u}, {v})");
+            assert!((uv[0] - u).abs() < 1e-9 && (uv[1] - v).abs() < 1e-9, "at ({u}, {v}): {uv:?}");
+        }
+    }
+}
+
+
+/// A sheet on a Bézier patch of degree 8 in u and 2 in v whose middle control row zigzags 14 mm
+/// at every step (z = ±7 in turn, x one step of 1 mm), its outer rows flat: the surface is
+/// z = 14 v (1 - v) (1 - 2u)^8, smooth and never folding, but its net turns back by more than 170
+/// degrees at each point of an interior line, which the kernel's check fails (`SmBSplineSurface`
+/// test 5). Its net is refined by knot insertion until
+/// it does not: the same surface, and the sheet checks cleanly.
+#[test]
+fn a_patch_whose_net_zigzags_over_a_smooth_surface_is_read_on_a_refined_net() {
+    let n = 8;
+    let z = |i: usize| if i.is_multiple_of(2) { 7.0 } else { -7.0 };
+    let net: Vec<[V; 3]> = (0..=n).map(|i| [[i as f64, 0.0, 0.0], [i as f64, 5.0, z(i)], [i as f64, 10.0, 0.0]]).collect();
+    let surface_at = |u: f64, v: f64| [8.0 * u, 10.0 * v, 14.0 * v * (1.0 - v) * det::powi(1.0 - 2.0 * u, 8)];
+    let mut w = W::default();
+    let rows: Vec<String> = net.iter().map(|r| format!("(#{},#{},#{})", w.pt(r[0]), w.pt(r[1]), w.pt(r[2]))).collect();
+    let surface = w
+        .add(format!("B_SPLINE_SURFACE_WITH_KNOTS('',8,2,({}),.UNSPECIFIED.,.F.,.F.,.F.,(9,9),(3,3),(0.,1.),(0.,1.),.UNSPECIFIED.)", rows.join(",")));
+    let corners = [surface_at(0.0, 0.0), surface_at(1.0, 0.0), surface_at(1.0, 1.0), surface_at(0.0, 1.0)];
+    let vs: Vec<u64> = corners.iter().map(|&p| w.vertex(p)).collect();
+    // The flat sides (v = 0 and v = 1) are lines, the sides at u = 0 and u = 1 the patch's end columns.
+    let column_curve = |w: &mut W, i: usize| {
+        let pts: Vec<u64> = net[i].iter().map(|&p| w.pt(p)).collect();
+        w.add(format!("B_SPLINE_CURVE_WITH_KNOTS('',2,({}),.UNSPECIFIED.,.F.,.F.,(3,3),(0.,1.),.UNSPECIFIED.)", list(&pts)))
+    };
+    let (start, end) = (column_curve(&mut w, 0), column_curve(&mut w, n));
+    let e0 = w.line_edge((vs[0], corners[0]), (vs[1], corners[1]), true, 1.0);
+    let e1 = w.add(format!("EDGE_CURVE('',#{},#{},#{end},.T.)", vs[1], vs[2]));
+    let e2 = w.line_edge((vs[3], corners[3]), (vs[2], corners[2]), true, 1.0);
+    let e3 = w.add(format!("EDGE_CURVE('',#{},#{},#{start},.T.)", vs[0], vs[3]));
+    let uses = [w.oe(e0, true), w.oe(e1, true), w.oe(e2, false), w.oe(e3, false)];
+    let bound = w.bound(&uses, true, true);
+    let face = w.face(&[bound], surface, true);
+    let open = w.add(format!("OPEN_SHELL('',(#{face}))"));
+    let model = w.add(format!("SHELL_BASED_SURFACE_MODEL('zigzag',(#{open}))"));
+    let sheet = one_solid(&w.file_with_uncertainty(&[model], 1e-7));
+
+    let (body, _) = solidcore_ops::body::Body::from_record(&sheet.brep, false).unwrap();
+    let report = body.check(solidcore_ops::check::CheckLevel::Basic).unwrap();
+    assert!(report.is_valid(), "{report}");
+    assert!(sheet.notes.iter().any(|n| n.contains("refined by knot insertion")), "{:?}", sheet.notes);
+    let BSurface::Spline { u_knots, points, .. } = &sheet.brep.faces[0].surface else { panic!("a spline face") };
+    assert!(points.len() > n + 1, "{} rows", points.len());
+    assert_eq!(u_knots.first(), Some(&0.0));
+    // The same surface: at every sampled parameter, its closed form to rounding.
+    let eval = crate::kernel::SurfaceEval::new(&sheet.brep.faces[0].surface).unwrap();
+    for i in 0..=10 {
+        for j in 0..=4 {
+            let (u, v) = (i as f64 / 10.0, j as f64 / 4.0);
+            let p = eval.point([u, v]).unwrap();
+            let q = surface_at(u, v);
+            assert!(p.dist(Vec3::new(q[0], q[1], q[2])) < 1e-9, "at ({u}, {v}): {p:?} vs {q:?}");
+        }
+    }
+}
+
 /// A unit square sheet bounded by one closed edge on a closed polygon spline round it (its seam
 /// at (1, 0.5)), from the vertex there to itself, or with `twin_ends` to a second VERTEX_POINT at
 /// the same point.
@@ -12536,6 +12727,42 @@ fn a_trimmed_torus_sector_across_its_seam_imports_closed() {
     let expected = 2.0 * angle * major * minor * (PI + 2.0) + PI * minor * minor;
     let area = body.area(1e-7).unwrap();
     assert!((area - expected).abs() < 1e-6 * expected, "{area} versus {expected}");
+}
+
+/// A solid whose faces share no topology: each face of its CLOSED_SHELL is bounded by EDGE_CURVEs
+/// and VERTEX_POINTs of its own, at the points and on the curves its neighbours' are (what a
+/// writer that exports face by face gives). The faces are one closed shell once their coincident
+/// vertices are one, as ISO 10303-42 has a closed shell's edges each used by two faces: a 10 mm
+/// cube with a 4 mm through bore, written by OCCT 8.0, its faces then given their own edges and
+/// vertices. It reads as the cube: one valid solid of 7 faces, 1000 - 40 pi mm^3.
+#[test]
+fn a_closed_shell_of_faces_with_edges_of_their_own_is_sewn() {
+    let ex = p21::parse(include_str!("../tests/fixtures/holed-cube-faces-unsewn.step")).unwrap();
+    let s = one_solid(&ex);
+    assert_eq!(counts(&s.brep)[2], 7);
+    let (body, _) = solidcore_ops::body::Body::from_record(&s.brep, false).unwrap();
+    let check = body.check(solidcore_ops::CheckLevel::All).unwrap();
+    assert_eq!(check.failures, 0, "{check:?}");
+    let volume = body.mass_properties(1e-9).unwrap().volume;
+    let expected = 1000.0 - 40.0 * PI;
+    assert!((volume - expected).abs() <= 1e-9 * expected, "{volume} versus {expected}");
+}
+
+/// A ring torus (radii 30 and 4) written by OCCT 8.0 as one face bounded by its two seam circles,
+/// both at its one vertex, each use then written as an EDGE_CURVE of its own: four closed edges on
+/// one vertex, two copies of each circle. The two copies on one curve record over one interval are
+/// one edge however many other edges share their vertex: one valid solid, 2 pi^2 R r^2.
+#[test]
+fn a_torus_whose_seam_uses_are_edges_of_their_own_is_sewn() {
+    let ex = p21::parse(include_str!("../tests/fixtures/torus-face-unsewn-seams.step")).unwrap();
+    let s = one_solid(&ex);
+    assert_eq!(counts(&s.brep)[2..], [1, 2, 1]);
+    let (body, _) = solidcore_ops::body::Body::from_record(&s.brep, false).unwrap();
+    let check = body.check(solidcore_ops::CheckLevel::All).unwrap();
+    assert_eq!(check.failures, 0, "{check:?}");
+    let volume = body.mass_properties(1e-9).unwrap().volume;
+    let expected = 2.0 * PI * PI * 30.0 * 16.0;
+    assert!((volume - expected).abs() <= 1e-9 * expected, "{volume} versus {expected}");
 }
 
 /// Runs `there` and each of `each`'s workers on threads of their own, catching a panic there as

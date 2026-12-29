@@ -4103,6 +4103,8 @@ fn blend_impl(
         }
         _ => false,
     };
+    // what the tries below work out alike is worked out once
+    let _kept = solidcore::blend::repeats::keep_answers();
     // counted from the start of the try that made the blend
     let kept_at = std::cell::Cell::new(0);
     let made = then_at_end_rims(

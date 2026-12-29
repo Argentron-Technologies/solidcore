@@ -943,6 +943,11 @@ pub struct Caches {
     /// [`Self::uv_drop_memo`] is. Off when [`Kernel::memoize_curve_caches`] is false; clearing it
     /// changes no result, only speed.
     pub(crate) face_box_memo: Arc<Mutex<crate::query::face::bounds_memo::FaceBoxMemo>>,
+    /// Not upstream: the decompositions of trimmed surface caches by their surface's content
+    /// (`surface::surface_cache::p1::BaseTreeShelf`), in a kernel given [`SharedMemos`]; `None` in
+    /// one that was not. Off when [`Kernel::memoize_curve_caches`] is false; clearing it changes no
+    /// result, only speed.
+    pub(crate) base_trees: Option<Arc<Mutex<crate::surface::surface_cache::p1::BaseTreeShelf>>>,
     /// Not upstream: the outlines of faces with many edges, kept while their B-rep is not
     /// written to (`query::face::outline_memo`). Off when [`Kernel::memoize_curve_caches`] is
     /// false; clearing it changes no result, only speed. A [`RefCell`] and not shared: it
@@ -1079,6 +1084,7 @@ impl Default for Caches {
             fit_gap_memo: Arc::default(),
             uv_drop_memo: Arc::default(),
             face_box_memo: Arc::default(),
+            base_trees: None,
             face_outline_memo: RefCell::default(),
             layer_memo: Arc::default(),
             prove_lazy_trim_raise: true,
@@ -3885,6 +3891,7 @@ pub struct SharedMemos {
     fit_gap_memo: Arc<Mutex<crate::topology::edgeuse::p3::FitGapMemo>>,
     uv_drop_memo: Arc<Mutex<crate::topology::edgeuse::p3::UvDropMemo>>,
     face_box_memo: Arc<Mutex<crate::query::face::bounds_memo::FaceBoxMemo>>,
+    base_trees: Arc<Mutex<crate::surface::surface_cache::p1::BaseTreeShelf>>,
 }
 
 impl Clone for SharedMemos {
@@ -3898,6 +3905,7 @@ impl Clone for SharedMemos {
             fit_gap_memo: Arc::clone(&self.fit_gap_memo),
             uv_drop_memo: Arc::clone(&self.uv_drop_memo),
             face_box_memo: Arc::clone(&self.face_box_memo),
+            base_trees: Arc::clone(&self.base_trees),
         }
     }
 }
@@ -3915,6 +3923,7 @@ impl Kernel {
             fit_gap_memo: Arc::clone(&self.caches.fit_gap_memo),
             uv_drop_memo: Arc::clone(&self.caches.uv_drop_memo),
             face_box_memo: Arc::clone(&self.caches.face_box_memo),
+            base_trees: self.caches.base_trees.clone().unwrap_or_default(),
         }
     }
 
@@ -3928,6 +3937,7 @@ impl Kernel {
         self.caches.fit_gap_memo = Arc::clone(&memos.fit_gap_memo);
         self.caches.uv_drop_memo = Arc::clone(&memos.uv_drop_memo);
         self.caches.face_box_memo = Arc::clone(&memos.face_box_memo);
+        self.caches.base_trees = Some(Arc::clone(&memos.base_trees));
     }
 
     /// Diagnostic `(entries, hits, misses)` of the per-face tight bounding-box memo (#25037).
@@ -3955,6 +3965,7 @@ impl Kernel {
                 fit_gap_memo: Arc::clone(&k.caches.fit_gap_memo),
                 uv_drop_memo: Arc::clone(&k.caches.uv_drop_memo),
                 face_box_memo: Arc::clone(&k.caches.face_box_memo),
+                base_trees: k.caches.base_trees.clone(),
                 // (shared with the parent, as the fit gaps: a hit is what working it out gives)
                 curve_analysis: Arc::clone(&k.caches.curve_analysis),
                 prove_lazy_trim_raise: k.caches.prove_lazy_trim_raise,

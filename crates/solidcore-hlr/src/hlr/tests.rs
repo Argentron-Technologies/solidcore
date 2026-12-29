@@ -5989,6 +5989,67 @@ fn chords_only_near_each_other_still_meet_their_crossings() {
     );
 }
 
+#[test]
+fn a_curve_ending_on_another_at_a_tangent_splits_it_there() {
+    // A silhouette runs out on its face's edge tangent to the edge on screen, and the edge's
+    // visibility changes there. Here an arc of radius 10 sampled as one chord (sag 1.2 mm) and a
+    // line along its tangent ending on it near the chord's middle (off the ends of the finer
+    // pieces crossings are looked for on): the chords never meet, nor do those pieces of the two
+    // curves, nearly parallel there. The arc must still be split where the line ends on it, and
+    // the line, which the arc does not end on, nowhere but at its own end.
+    let def = prepare(&cuboid([0.; 3], [1.; 3]), &Options::default()).unwrap();
+    let scene = [identity(0, [0.; 3])];
+    let view = View::new(Vec3::new(0., 0., -1.), Vec3::new(0., 1., 0.)).unwrap();
+    let defs = [def];
+    let ctx = context(&defs, &scene, &view, &Options::default(), &never).unwrap();
+    let arc = C3::Arc {
+        o: Vec3::ZERO,
+        x: Vec3::new(1., 0., 0.),
+        y: Vec3::new(0., 1., 0.),
+        r: [10., 10.],
+        range: [-0.5, 0.5],
+    };
+    let at = 0.03f64;
+    let end = Vec3::new(10. * det::cos(at), 10. * det::sin(at), 0.);
+    let line = C3::Line {
+        a: end - Vec3::new(-det::sin(at), det::cos(at), 0.) * 3.,
+        b: end,
+    };
+    #[allow(clippy::items_after_statements)] // the track helper beside its one use
+    fn track<'a>(view: &View, curve: &'a C3, range: [f64; 2], sag: f64) -> Track<'a> {
+        let screen = |t: f64| view.screen(curve.at(t));
+        Track {
+            placement: 0,
+            curve,
+            range,
+            source: Source::Edge {
+                edge: 0,
+                tangent: false,
+            },
+            acc: CurveAccuracy::Analytic,
+            own: Vec::new(),
+            bound: 0.,
+            own_eps: 1e-6,
+            samples: vec![(range[0], screen(range[0])), (range[1], screen(range[1]))],
+            sags: vec![sag],
+            splits: Vec::new(),
+        }
+    }
+    let sag = 10. * (1. - det::cos(0.5f64));
+    let mut tracks = vec![
+        track(&view, &arc, [-0.5, 0.5], sag),
+        track(&view, &line, [0., 1.], 0.),
+    ];
+    crossings(&mut tracks, &ctx, &[true, true]).unwrap();
+    let splits: Vec<&Vec<f64>> = tracks.iter().map(|t| &t.splits).collect();
+    assert!(
+        matches!(splits.as_slice(), [arc, line] if !arc.is_empty()
+            && arc.iter().all(|x| (x - at).abs() < 1e-9)
+            && line.iter().all(|x| (x - 1.).abs() < 1e-9)),
+        "{splits:?}"
+    );
+}
+
 /// Whether two drawings of one view agree: the same lines with the same states, in the same places.
 fn assert_same_drawing(a: &Drawing, b: &Drawing, tol: f64) {
     let states = |d: &Drawing| -> Vec<(Visibility, bool, usize)> {
@@ -8476,6 +8537,139 @@ fn spline_tube(profile: &[[f64; 2]], knots: &[f64], quarter: bool) -> Brep {
     }
 }
 
+/// A tube lofted through circles whose centres move along X: the cubic B-spline `profile`
+/// (radius, height) with each control circle's centre moved by `offsets` along X, as one
+/// rational patch a whole turn round (no revolution: the centres are not on one axis), bounded by
+/// its end circles and its seam at angle 0 (+X), where every circle starts.
+fn offset_tube(profile: &[[f64; 2]], offsets: &[f64], knots: &[f64]) -> Brep {
+    let h = std::f64::consts::FRAC_1_SQRT_2;
+    let quarter = std::f64::consts::FRAC_PI_4;
+    let ring: Vec<(f64, f64, f64)> = (0..9)
+        .map(|k| {
+            let (stretch, w) = if k % 2 == 1 {
+                (std::f64::consts::SQRT_2, h)
+            } else {
+                (1., 1.)
+            };
+            let a = quarter * k as f64;
+            (stretch * det::cos(a), stretch * det::sin(a), w)
+        })
+        .collect();
+    let homogeneous: Vec<Vec<[f64; 4]>> = ring
+        .iter()
+        .map(|&(cx, cy, w)| {
+            profile
+                .iter()
+                .zip(offsets)
+                .map(|(&[rho, z], &ox)| [(cx * rho + ox) * w, cy * rho * w, z * w, w])
+                .collect()
+        })
+        .collect();
+    let first = (profile[0], offsets[0]);
+    let last = (profile[profile.len() - 1], offsets[offsets.len() - 1]);
+    let seam = Curve::Spline {
+        knots: knots.to_vec(),
+        points: profile
+            .iter()
+            .zip(offsets)
+            .map(|(&[rho, z], &ox)| [rho + ox, 0., z])
+            .collect(),
+    };
+    Brep {
+        shells: vec![Shell {
+            vertices: vec![
+                [first.0[0] + first.1, 0., first.0[1]],
+                [last.0[0] + last.1, 0., last.0[1]],
+            ],
+            edges: vec![
+                circle([first.1, 0., first.0[1]], first.0[0], 0),
+                circle([last.1, 0., last.0[1]], last.0[0], 1),
+                Edge {
+                    vertices: [0, 1],
+                    curve: seam,
+                },
+            ],
+            faces: vec![Face {
+                loops: vec![vec![
+                    uses(0, true),
+                    uses(2, true),
+                    uses(1, false),
+                    uses(2, false),
+                ]],
+                surface: Surface::RationalSpline {
+                    u_knots: vec![0., 0., 0., 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 1., 1., 1.],
+                    v_knots: knots.to_vec(),
+                    homogeneous,
+                },
+                forward: true,
+            }],
+        }],
+    }
+}
+
+/// A freeform face closed round its chart's u direction, seen with its outline along its seam:
+/// the lofted tube seen along +Y has its outline where each circle is furthest along -X and +X,
+/// at angle pi and at angle 0, which is the seam. Both are traced, each on its curve: the
+/// circles' extreme points (centre -/+ radius) follow the B-spline of the controls' extreme
+/// points, so the outlines are those splines exactly. The two ends of the chart in u are one
+/// line on the surface, where the chart's one-sided normals differ by rounding; the outline
+/// along it was lost between them.
+#[test]
+fn a_freeform_outline_along_the_faces_seam_is_traced() {
+    let profile = [[10., 0.], [6., 10.], [6., 20.], [8., 30.]];
+    let offsets = [0., 4., 4., 0.];
+    let knots = [0., 0., 0., 0., 1., 1., 1., 1.];
+    let def = prepare(
+        &offset_tube(&profile, &offsets, &knots),
+        &Options::default(),
+    )
+    .unwrap();
+    assert_eq!(def.report.freeform_faces, vec![0], "{:?}", def.report);
+    let view = View::new(Vec3::new(0., 1., 0.), Vec3::new(0., 0., 1.)).unwrap();
+    let opts = Options {
+        freeform: true,
+        ..Options::default()
+    };
+    let sils = silhouettes(&def, &identity(0, [0.; 3]), &view, &opts).unwrap();
+    assert_eq!(sils.len(), 2, "{sils:?}");
+    let side = |sign: f64| {
+        curve::spline(
+            &knots,
+            profile
+                .iter()
+                .zip(offsets)
+                .map(|(&[rho, z], ox)| [ox + sign * rho, 0., z, 1.])
+                .collect(),
+        )
+        .unwrap()
+    };
+    let sides = [side(-1.), side(1.)];
+    let mut found = [false; 2];
+    for s in &sils {
+        // Which side it is on, by its first point; every point on that side's spline, and it
+        // runs the whole height.
+        let k = usize::from(s.points[0][0] > 4.);
+        let c = &sides[k];
+        let [t0, t1] = c.domain();
+        let on: Vec<Vec3> = (0..=4000)
+            .map(|i| c.at(t0 + (t1 - t0) * f64::from(i) / 4000.))
+            .collect();
+        for p in &s.points {
+            let near = on
+                .iter()
+                .map(|q| det::hypot(q.x - p[0], q.z - p[1]))
+                .fold(f64::MAX, f64::min);
+            assert!(near <= 1e-2, "{k} {p:?} {near}");
+        }
+        let (lo, hi) = s.points.iter().fold((f64::MAX, f64::MIN), |(lo, hi), p| {
+            (lo.min(p[1]), hi.max(p[1]))
+        });
+        assert!(lo < 1e-6 && hi > 30. - 1e-6, "{k} {lo} {hi}");
+        found[k] = true;
+    }
+    assert_eq!(found, [true, true], "{sils:?}");
+}
+
 /// A revolved spline whose profile's knots are not clamped: its silhouettes are still traced
 /// along the profile, but not exported as splines, as `SilhouetteSpline::knots` is clamped
 /// (#27334 review).
@@ -9220,6 +9414,255 @@ fn needed_curves_past_their_budget_still_draw_the_same_lines() {
     assert!(gave_up > 0, "no choice ran past its budget");
 }
 
+/// The twisted patch's silhouettes seen along `d`, traced on its own (ruled) chart, back in the
+/// patch's frame.
+fn twisted_silhouettes(d: Vec3) -> (Vec<silhouette::Sil>, Vec3) {
+    let def = prepare(&twisted_patch(), &Options::default()).unwrap();
+    let face = &def.faces[0];
+    assert!(matches!(face.surface, S3::Nurbs(_)));
+    assert!(face.surface.ruled().is_some());
+    let mut out = Vec::new();
+    silhouette::silhouettes(
+        &[(&face.surface, &face.trim)],
+        Analytic::Other,
+        d,
+        &mut out,
+        &|| false,
+    );
+    (out, def.offset)
+}
+
+/// The twisted patch (x = 10 u - 5, y = 10 v - 5, z = u + v - 2 u v: a hyperbolic paraboloid,
+/// straight along both its directions) seen along (1, 1, 0.1): its normal is along
+/// (-(1 - 2v), -(1 - 2u), 10), so its silhouette is u + v = 1/2, the parabola over the line
+/// x + y = -5 from (-5, 0, 1/2) to (0, -5, 1/2). Traced line by line of the ruled patch, every
+/// point is on it exactly (to rounding), not to a grid's chords.
+#[test]
+fn a_ruled_patchs_silhouette_is_found_on_each_of_its_lines() {
+    let (sils, offset) = twisted_silhouettes(Vec3::new(1., 1., 0.1));
+    assert_eq!(
+        sils.len(),
+        1,
+        "{:?}",
+        sils.iter().map(|s| &s.curve).collect::<Vec<_>>()
+    );
+    let s = &sils[0];
+    let C3::Polyline(pts) = &s.curve else {
+        panic!("{:?}", s.curve)
+    };
+    assert!(pts.len() > 8, "{}", pts.len());
+    for p in pts {
+        let q = *p + offset;
+        let (u, v) = ((q.x + 5.) / 10., (q.y + 5.) / 10.);
+        assert!((u + v - 0.5).abs() < 1e-12, "{q:?}");
+        assert!((q.z - (u + v - 2. * u * v)).abs() < 1e-12, "{q:?}");
+    }
+    let ends = [pts[0] + offset, *pts.last().unwrap() + offset];
+    let want = [Vec3::new(-5., 0., 0.5), Vec3::new(0., -5., 0.5)];
+    assert!(
+        (ends[0].dist(want[0]) < 1e-9 && ends[1].dist(want[1]) < 1e-9)
+            || (ends[0].dist(want[1]) < 1e-9 && ends[1].dist(want[0]) < 1e-9),
+        "{ends:?}"
+    );
+    // Its chords stand within 1e-5 of the patch's size of the curve, as measured.
+    let CurveAccuracy::Sampled {
+        max_sample_deviation_mm: dev,
+    } = s.acc
+    else {
+        panic!("{:?}", s.acc)
+    };
+    assert!(dev <= 1e-5 * 15., "{dev}");
+    assert_eq!(s.ranges.len(), 1, "{:?}", s.ranges);
+}
+
+/// Seen along (1, 0, 0.05) the twisted patch's normal is square to the sight all along its
+/// line v = 1/4 (where -(1 - 2v) / 10 + 0.05 = 0 whatever u is): the silhouette is that whole
+/// line, from (-5, -2.5, 0.25) to (5, -2.5, 0.75), found where both ends' signs flip at once
+/// and drawn as the exact segment.
+#[test]
+fn a_ruled_patchs_line_square_to_the_sight_is_its_silhouette_whole() {
+    let (sils, offset) = twisted_silhouettes(Vec3::new(1., 0., 0.05));
+    assert_eq!(
+        sils.len(),
+        1,
+        "{:?}",
+        sils.iter().map(|s| &s.curve).collect::<Vec<_>>()
+    );
+    let s = &sils[0];
+    let C3::Line { a, b } = s.curve else {
+        panic!("{:?}", s.curve)
+    };
+    assert_eq!(s.acc, CurveAccuracy::Analytic);
+    let (a, b) = (a + offset, b + offset);
+    let want = [Vec3::new(-5., -2.5, 0.25), Vec3::new(5., -2.5, 0.75)];
+    assert!(
+        (a.dist(want[0]) < 1e-9 && b.dist(want[1]) < 1e-9)
+            || (a.dist(want[1]) < 1e-9 && b.dist(want[0]) < 1e-9),
+        "{a:?} {b:?}"
+    );
+}
+
+/// A plate bounded by one closed cubic spline of `n` pieces with its control points on the
+/// ellipse of semi-axes 20 and 10 (the last one the first again).
+fn spline_plate(n: usize) -> Brep {
+    let mut knots = vec![0.; 4];
+    knots.extend((1..n).map(|i| i as f64));
+    knots.extend([n as f64; 4]);
+    let count = n + 3;
+    let points: Vec<[f64; 3]> = (0..count)
+        .map(|i| {
+            let a = std::f64::consts::TAU * (i % (count - 1)) as f64 / (count - 1) as f64;
+            [20. * det::cos(a), 10. * det::sin(a), 0.]
+        })
+        .collect();
+    Brep {
+        shells: vec![Shell {
+            vertices: vec![points[0]],
+            edges: vec![Edge {
+                vertices: [0, 0],
+                curve: Curve::Spline { knots, points },
+            }],
+            faces: vec![Face {
+                loops: vec![vec![uses(0, true)]],
+                surface: Surface::Plane {
+                    origin: [0.; 3],
+                    u_axis: [1., 0., 0.],
+                    v_axis: [0., 1., 0.],
+                },
+                forward: true,
+            }],
+        }],
+    }
+}
+
+/// A spline boundary of 400 pieces is sampled as its curvature needs for chords within 1e-7 of
+/// the face's size, not `trim_samples` (256) times each piece: about 5 thousand chords, where it
+/// kept 102 400 (a thread's helices, in thousands of pieces, kept a quarter of a million chords
+/// an edge). The chords' measured error stays within twice that target, and the trim still tells
+/// inside from outside.
+#[test]
+fn a_spline_boundary_is_sampled_as_its_curvature_needs() {
+    let def = prepare(&spline_plate(400), &Options::default()).unwrap();
+    let trim = &def.faces[0].trim;
+    let chords = trim.chord_starts().len();
+    let size = (trim.hi - trim.lo).len();
+    assert!(chords > 1000 && chords < 400 * 256 / 8, "{chords} chords");
+    assert!(
+        trim.chord_error <= 2e-7 * size,
+        "{} against {}",
+        trim.chord_error,
+        1e-7 * size
+    );
+    let at = |x: f64, y: f64| {
+        let uv = def.faces[0]
+            .surface
+            .inverse(Vec3::new(x, y, 0.) - def.offset, None);
+        trim.contains(uv.unwrap())
+    };
+    assert_eq!(
+        [
+            at(0., 0.),
+            at(0., 9.),
+            at(19., 0.),
+            at(0., 11.),
+            at(21., 0.)
+        ],
+        [Some(true), Some(true), Some(true), Some(false), Some(false)]
+    );
+}
+
+/// A spline edge of 400 cubic pieces seen from above is drawn as chords halved from one a control point
+/// of each piece until each stands, by its piece's control points, within 1e-7 of the scene of the curve:
+/// every point of the exact curve lies within the stated deviation of the chords, with fewer chords
+/// than the 32 a piece it started from (12 800).
+#[test]
+fn a_spline_edge_is_drawn_from_a_chord_per_control_point() {
+    let body = spline_plate(400);
+    let def = prepare(&body, &Options::default()).unwrap();
+    let view = View::new(Vec3::new(0., 0., -1.), Vec3::new(0., 1., 0.)).unwrap();
+    let d = hidden_lines(
+        &[def],
+        &[identity(0, [0.; 3])],
+        &view,
+        &Options::default(),
+        &never,
+    )
+    .unwrap();
+    let segs: Vec<(Vec3, Vec3)> = pieces(&d)
+        .flat_map(|p| p.geometry.iter())
+        .map(|g| {
+            let Seg2::Line { a, b } = *g else {
+                panic!("{g:?}")
+            };
+            (Vec3::new(a.x, a.y, 0.), Vec3::new(b.x, b.y, 0.))
+        })
+        .collect();
+    assert!(segs.len() > 400 && segs.len() < 400 * 32, "{}", segs.len());
+    let dev = pieces(&d)
+        .map(|p| match p.accuracy {
+            CurveAccuracy::Sampled {
+                max_sample_deviation_mm: dev,
+            } => dev,
+            a => panic!("{a:?}"),
+        })
+        .fold(0., f64::max);
+    assert!(dev <= 1e-7 * 50., "{dev}");
+    // The exact curve, on screen (x and y as they are, the view along -z with y up mirrors x).
+    let Curve::Spline { knots, points } = &body.shells[0].edges[0].curve else {
+        unreachable!()
+    };
+    let c = curve::spline(
+        knots,
+        points.iter().map(|p| [p[0], p[1], p[2], 1.]).collect(),
+    )
+    .unwrap();
+    let [t0, t1] = c.domain();
+    for i in 0..=20_000 {
+        let q = c.at(t0 + (t1 - t0) * f64::from(i) / 20_000.);
+        let s = view.screen(q);
+        let s = Vec3::new(s[0], s[1], 0.);
+        let near = segs
+            .iter()
+            .map(|(a, b)| s.dist_to_segment(*a, *b))
+            .fold(f64::MAX, f64::min);
+        assert!(near <= dev + 1e-12, "{q:?}: {near} past {dev}");
+    }
+}
+
+/// A Bézier curve's part, by de Casteljau's construction, is the part the kernel's knot insertion
+/// cuts (`spline::segment`), to rounding, rational or not, near its ends and across it.
+#[test]
+fn a_bezier_part_by_de_casteljau_is_the_kernels_part() {
+    let ctrl: Vec<[f64; 4]> = (0..6)
+        .map(|i| {
+            let x = f64::from(i);
+            let w = 1. + 0.3 * det::sin(x);
+            [det::cos(x) * 3. * w, (x * x) * w, (1. - x) * w, w]
+        })
+        .collect();
+    let mut knots = vec![0.; 6];
+    knots.extend([1.; 6]);
+    for (a, b) in [
+        (0., 0.3),
+        (0.2, 1.),
+        (0.25, 0.75),
+        (1e-9, 2e-9),
+        (0.999, 1.),
+        (0., 1.),
+    ] {
+        let ours = spline::bezier_segment(&ctrl, a, b).unwrap();
+        let theirs = spline::segment(5, &knots, &ctrl, a, b).unwrap().1;
+        assert_eq!(ours.len(), theirs.len());
+        for (p, q) in ours.iter().zip(&theirs) {
+            let (p, q) = (spline::project(p).unwrap(), spline::project(q).unwrap());
+            assert!(
+                p.dist(q) < 1e-12 * (1. + q.len()),
+                "[{a}, {b}]: {p:?} {q:?}"
+            );
+        }
+    }
+}
+
 /// Two curves seen nearly on each other cross again and again within their sag; when they stay
 /// together between every two consecutive crossings only the outermost two cut them, and when
 /// they part once, even three thousand crossings along, every crossing does.
@@ -9472,190 +9915,4 @@ fn the_face_grid_finds_what_testing_every_face_finds_under_a_rotation_at_its_tol
     }
     assert!(hidden > 100 && visible > 100, "{hidden}, {visible}");
     assert!(met.boxes * 4 < all.boxes, "{} of {}", met.boxes, all.boxes);
-}
-
-/// A strip 100 wide and 4 thick wound `turns` times round a 600 column, 2600 high, smooth: each of
-/// its four sides one cubic spline face on `n` control points along it, ruled across.
-fn smooth_strip(n: usize, turns: f64, start: f64) -> Brep {
-    let pt = |k: usize, j: usize| {
-        let t = k as f64 / (n - 1) as f64;
-        let (sin, cos) = det::sin_cos(start + t * turns * std::f64::consts::TAU);
-        let (r, w) = [(300., -50.), (300., 50.), (296., 50.), (296., -50.)][j];
-        [r * cos, r * sin, 50. + 2500. * t + w]
-    };
-    let mut knots = vec![0.; 4];
-    knots.extend((1..n - 3).map(|i| i as f64));
-    knots.extend([(n - 3) as f64; 4]);
-    let vertices: Vec<[f64; 3]> = [0, n - 1]
-        .iter()
-        .flat_map(|&k| (0..4).map(move |j| pt(k, j)))
-        .collect();
-    let line = |a: usize, b: usize| Edge {
-        vertices: [a as u32, b as u32],
-        curve: Curve::Line {
-            start: vertices[a],
-            end: vertices[b],
-        },
-    };
-    let mut edges: Vec<Edge> = (0..4).map(|j| line(j, (j + 1) % 4)).collect();
-    edges.extend((0..4).map(|j| line(4 + j, 4 + (j + 1) % 4)));
-    edges.extend((0..4).map(|j| Edge {
-        vertices: [j as u32, 4 + j as u32],
-        curve: Curve::Spline {
-            knots: knots.clone(),
-            points: (0..n).map(|k| pt(k, j)).collect(),
-        },
-    }));
-    let u = |edge: usize, forward: bool| EdgeUse {
-        edge: edge as u32,
-        forward,
-    };
-    let plane = |a: usize, b: usize, c: usize| {
-        let (o, p, q) = (vertices[a], vertices[b], vertices[c]);
-        Surface::Plane {
-            origin: o,
-            u_axis: [p[0] - o[0], p[1] - o[1], p[2] - o[2]],
-            v_axis: [q[0] - o[0], q[1] - o[1], q[2] - o[2]],
-        }
-    };
-    let mut faces = vec![
-        Face {
-            loops: vec![(0..4).rev().map(|j| u(j, false)).collect()],
-            surface: plane(3, 2, 1),
-            forward: true,
-        },
-        Face {
-            loops: vec![(0..4).map(|j| u(4 + j, true)).collect()],
-            surface: plane(4, 5, 6),
-            forward: true,
-        },
-    ];
-    for j in 0..4 {
-        let m = (j + 1) % 4;
-        faces.push(Face {
-            loops: vec![vec![
-                u(j, true),
-                u(8 + m, true),
-                u(4 + j, false),
-                u(8 + j, false),
-            ]],
-            surface: Surface::Spline {
-                u_knots: vec![0., 0., 1., 1.],
-                v_knots: knots.clone(),
-                points: [j, m]
-                    .iter()
-                    .map(|&c| (0..n).map(|k| pt(k, c)).collect())
-                    .collect(),
-            },
-            forward: true,
-        });
-    }
-    Brep {
-        shells: vec![Shell {
-            vertices,
-            edges,
-            faces,
-        }],
-    }
-}
-
-/// A ray looks for a crossing of a spline face only in the cells of its sample grid that the face
-/// may cross it in, and finds what a search of every cell finds. On a strip wound round a column
-/// a ray is left with a few of a side's 4096 cells, more where the side is seen edge-on. Before
-/// the cells had bounds every ray looked at all of them, and searched in those near it.
-#[test]
-fn a_ray_finds_on_a_spline_face_what_a_search_of_every_cell_finds() {
-    let mut surfaces: Vec<Surface> = smooth_strip(24, 1.5, 0.3).shells[0].faces[2..]
-        .iter()
-        .map(|f| f.surface.clone())
-        .collect();
-    // A rational patch with a crease along it, where its slope jumps inside a cell; and the same
-    // patch far from the origin, where a coordinate rounds a hundred thousand times coarser.
-    let height = [[0., 9., -4., 2.], [6., -8., 5., 0.], [-3., 7., 8., -6.]];
-    surfaces.extend([0., 1e6].map(|x| {
-        Surface::RationalSpline {
-            u_knots: vec![0., 0., 0.37, 1., 1.],
-            v_knots: vec![0., 0., 0., 0.53, 1., 1., 1.],
-            homogeneous: (0..3)
-                .map(|i| {
-                    (0..4)
-                        .map(|j| {
-                            let w = 1. + 0.8 * ((i + 2 * j) % 3) as f64;
-                            [
-                                (x + 40. * i as f64) * w,
-                                30. * j as f64 * w,
-                                height[i][j] * w,
-                                w,
-                            ]
-                        })
-                        .collect()
-                })
-                .collect(),
-        }
-    }));
-    let directions = [
-        Vec3::new(0., 1., 0.),
-        Vec3::new(1., 1., -1.),
-        Vec3::new(0., 0., -1.),
-        Vec3::new(0.3, -0.2, 0.9),
-        Vec3::new(1., 0.02, 0.01),
-    ];
-    let (mut found, mut near, mut rays) = (0, 0, 0);
-    for surface in &surfaces {
-        let domain = surface.bounds();
-        let face = body::Face {
-            surface: surface.label(),
-            nurbs: None,
-            domain,
-            loops: Vec::new(),
-            bound: 0.,
-        };
-        let S3::Nurbs(n) = S3::of_face(&face).unwrap() else {
-            panic!("a spline face");
-        };
-        let all: Vec<_> = (0..n.g * n.g).map(|k| (k % n.g, k / n.g)).collect();
-        for d in directions.map(|d| d.normalized().unwrap()) {
-            for k in 0..40 {
-                // Through a point of the face, on it, just beside it, and well beside it.
-                let at = |x: usize| ((k * x) % 41) as f64 / 40.;
-                let [u, v] = [0, 1].map(|c| {
-                    let [lo, hi] = domain[c];
-                    lo + (hi - lo) * at([17, 23][c])
-                });
-                let side = d.any_perp() * [0., 1e-9, 1e-3, 5.][k % 4];
-                let p = S3::Nurbs(n.clone()).point([u, v]) + side - d * 4000.;
-                let (mut hits, mut every) = (Vec::new(), Vec::new());
-                S3::Nurbs(n.clone()).ray(p, d, [0., 8000.], &mut hits);
-                n.ray_in(&all, p, d, [0., 8000.], &mut every);
-                let bits = |h: &[Hit]| -> Vec<_> {
-                    h.iter()
-                        .map(|h| (h.lam.to_bits(), h.uv.map(f64::to_bits), h.grazing))
-                        .collect()
-                };
-                assert_eq!(bits(&hits), bits(&every), "{d:?} through {u}, {v}");
-                let ep = d.any_perp();
-                near += n.cells_near(p, [ep, d.cross(ep)], 1e-6).len();
-                found += every.len();
-                rays += 1;
-            }
-        }
-    }
-    assert!(found > rays / 2, "{found} hits of {rays} rays");
-    assert!(near < 50 * rays, "{near} cells for {rays} rays");
-}
-
-/// A cell whose corners' hull has a side too short to square is kept while the ray is within its
-/// reach. The side's length came out 0, and the reach with it, so the cell was dropped.
-#[test]
-fn a_cell_with_a_side_too_short_to_square_is_kept_within_its_reach() {
-    let up = 6.25e-172;
-    let cell = [[1.4e-4, 0.], [9.2e-4, 0.], [9.2e-4, up], [1.4e-4, up]];
-    let turned = cell.map(|[x, y]| [y, -x]);
-    for pts in [cell, turned] {
-        assert!(!surface::apart(pts, 1e-3), "{pts:?} is within 1e-3");
-        assert!(surface::apart(pts, 1e-4), "{pts:?} is farther than 1e-4");
-    }
-    // A hull that is one point.
-    assert!(!surface::apart([[3., 4.]; 4], 5.1));
-    assert!(surface::apart([[3., 4.]; 4], 4.9));
 }

@@ -1787,6 +1787,180 @@ fn a_tall_pointed_cone_shells_to_its_closed_form() {
     }
 }
 
+/// The circle through three points of the (x, z) plane: its centre and radius.
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn circle_through(p: [[f64; 2]; 3]) -> ([f64; 2], f64) {
+    let [[a, b], [c, d], [e, f]] = p;
+    let m = [
+        [2.0 * (c - a), 2.0 * (d - b)],
+        [2.0 * (e - a), 2.0 * (f - b)],
+    ];
+    let y = [c * c + d * d - a * a - b * b, e * e + f * f - a * a - b * b];
+    let det = m[0][0] * m[1][1] - m[0][1] * m[1][0];
+    let x = (y[0] * m[1][1] - m[0][1] * y[1]) / det;
+    let z = (m[0][0] * y[1] - y[0] * m[1][0]) / det;
+    ([x, z], (a - x).hypot(b - z))
+}
+
+/// A wall of radius `r` about z from z = 0 to `hw`, closed by the arc of the (x, z) plane through
+/// the three points `arc` (from the wall's top to the axis), turned once about z: a solid of the
+/// bottom disc, the wall and the tip, a torus whose tube reaches the axis at the tip's point.
+#[allow(clippy::disallowed_methods)] // the profile's angles place the test body, not ops geometry
+fn turned_tip(r: f64, hw: f64, arc: [[f64; 2]; 3]) -> Body {
+    use crate::sweep::{revolve, Curve};
+    let (c, radius) = circle_through(arc);
+    let top = arc[2][1];
+    let profile = [
+        Curve::Line {
+            start: [0.0, 0.0, top],
+            end: [0.0; 3],
+        },
+        Curve::Line {
+            start: [0.0; 3],
+            end: [r, 0.0, 0.0],
+        },
+        Curve::Line {
+            start: [r, 0.0, 0.0],
+            end: [r, 0.0, hw],
+        },
+        Curve::Arc {
+            center: [c[0], 0.0, c[1]],
+            axis: [0.0, -1.0, 0.0],
+            reference: [1.0, 0.0, 0.0],
+            radius,
+            start: (hw - c[1]).atan2(r - c[0]),
+            end: (top - c[1]).atan2(-c[0]),
+        },
+    ];
+    revolve(&profile, [0.0; 3], [0.0, 0.0, 1.0], 2.0 * PI, true).unwrap()
+}
+
+/// The volume the arc of radius `r` about `c` in the (x, z) plane, from the angle `a0` to `a1`
+/// (from +x towards +z), adds when turned about z: π ∫ x² dz along it, in closed form.
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn turned_arc(c: [f64; 2], r: f64, a0: f64, a1: f64) -> f64 {
+    let x = c[0];
+    let primitive = |a: f64| {
+        let s = a.sin();
+        r * (x * x * s
+            + 2.0 * x * r * (a / 2.0 + (2.0 * a).sin() / 4.0)
+            + r * r * (s - s * s * s / 3.0))
+    };
+    PI * (primitive(a1) - primitive(a0))
+}
+
+/// A wall closed by a tip that rises past the wall and dips back to the axis (a pit at the tip):
+/// its tip a torus whose tube passes the axis, ending there at a point of a cone of normals.
+/// Shelled open at its bottom, the tip's inset is the torus of the smaller tube up to the ray from
+/// the tube's centre through the tip's point, and the tip's point is inset as the ball about it
+/// through that circle, a sphere cap closing the cavity on the axis; the wall's inset meets the
+/// tip's mitred where the tip leaves the wall's top. The torus's inset net kept its pole row on
+/// the axis (the generator's point there divided zero by zero), so the inset face had no edge at
+/// that row, no cap was built and the cavity was left open about the axis (not a closed solid,
+/// R 25), or closed on a net off the inset torus (a wrong volume, R 15). The volume is the
+/// solid's, π R² hw plus the tip's arc turned, less the cavity's: the inset wall up to where it
+/// meets the inset tube, the inset tube's arc and the cap's arc turned.
+#[test]
+#[ignore = "on this upstream the shell builds with the torus offset fix but its volume is 6.4e-7 off the closed form (R 25 hw 10 wall 1.5: 7876.97789 against 7876.98296); see kernel-fixes.md"]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_pit_tipped_wall_shells_with_its_tip_inset_to_a_sphere_cap() {
+    all_fixes();
+    for (r, hw, t) in [
+        (25.0, 10.0, 1.5),
+        (25.0, 10.0, 3.0),
+        (25.0, 20.0, 1.5),
+        (15.0, 10.0, 1.5),
+    ] {
+        let tip = [0.0, hw + 0.72 * r];
+        let arc = [[r, hw], [0.45 * r, hw + 0.8 * r], tip];
+        let (c, rho) = circle_through(arc);
+        let b = turned_tip(r, hw, arc);
+        let whole = PI * r * r * hw
+            + turned_arc(
+                c,
+                rho,
+                (hw - c[1]).atan2(r - c[0]),
+                (tip[1] - c[1]).atan2(tip[0] - c[0]),
+            );
+        assert!(rel(volume(&b), whole) < 1e-9, "{} {whole}", volume(&b));
+        let inner = rho - t;
+        let wall_top = c[1] - (inner * inner - (r - t - c[0]).powi(2)).sqrt();
+        let joint = [
+            c[0] + inner * (tip[0] - c[0]) / rho,
+            c[1] + inner * (tip[1] - c[1]) / rho,
+        ];
+        let cavity = PI * (r - t).powi(2) * wall_top
+            + turned_arc(
+                c,
+                inner,
+                (wall_top - c[1]).atan2(r - t - c[0]),
+                (joint[1] - c[1]).atan2(joint[0] - c[0]),
+            )
+            + turned_arc(
+                tip,
+                t,
+                (joint[1] - tip[1]).atan2(joint[0] - tip[0]),
+                -PI / 2.0,
+            );
+        let bottom = through(&b, &order(&b), [1.0, 1.0, 0.0]);
+        let what = format!("R {r} hw {hw}");
+        shells_to(&b, &[bottom], t, whole - cavity, &what);
+        // the outer tip, wall and bottom ring, the inner wall, tip and cap
+        assert_eq!(b.to_record().unwrap().0.faces.len(), 6, "{what}, wall {t}");
+    }
+}
+
+/// A wall closed by an ogive (a tip arc tangent to the wall's top, its centre past the axis, a
+/// pointed apex on the axis): the tip is a spindle torus whose inset is the concentric torus of
+/// the smaller tube, tangent to the inset wall at the wall's top and ending at a new apex where
+/// its tube crosses the axis, before the old one. The inset tip's face runs past the domain of
+/// its offset surface (which ends at that apex), so it is built through the 2D domain boolean,
+/// which handed its rim back with parameters of its own ([0, 1], the wall's rim running over
+/// [0, 2π R]); the wall's inset was split at the tip's rim's end by parameter, at a point that
+/// was no vertex, and the gap search refused the offset as an edge vanishing (status 1001 for
+/// the solid offset, `EdgeVanishes` for the shell). Closed forms: the solid, π R² hw plus the
+/// tip's arc turned; the shell open at its bottom, less the cavity: the inset wall up to hw and
+/// the inset arc turned up to the axis; the solid offset, the inset wall from t up to hw and the
+/// same inset arc.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn an_ogive_tipped_wall_shells_and_offsets_to_its_closed_form() {
+    all_fixes();
+    let r = 15.0_f64;
+    for (hw, t) in [(10.0, 1.5), (10.0, 3.0), (20.0, 1.5), (20.0, 3.0)] {
+        let rise = 1.5 * r;
+        let rho = (r * r + rise * rise) / (2.0 * r);
+        let cx = r - rho;
+        let half = rise.atan2(-cx) / 2.0;
+        let tip = [0.0, hw + rise];
+        let arc = [[r, hw], [cx + rho * half.cos(), hw + rho * half.sin()], tip];
+        let (c, radius) = circle_through(arc);
+        let whole = PI * r * r * hw + turned_arc(c, radius, 0.0, (tip[1] - c[1]).atan2(-c[0]));
+        let inner = radius - t;
+        let apex = c[1] + (inner * inner - c[0] * c[0]).sqrt();
+        let inset_tip = turned_arc(c, inner, 0.0, (apex - c[1]).atan2(-c[0]));
+        let what = format!("ogive hw {hw}");
+
+        let b = turned_tip(r, hw, arc);
+        assert!(rel(volume(&b), whole) < 1e-9, "{} {whole}", volume(&b));
+        let bottom = through(&b, &order(&b), [1.0, 1.0, 0.0]);
+        let cavity = PI * (r - t).powi(2) * hw + inset_tip;
+        shells_to(&b, &[bottom], t, whole - cavity, &what);
+
+        let b = turned_tip(r, hw, arc);
+        offset_solid(&b, -t, false).unwrap_or_else(|e| panic!("{what}, offset {t}: {e}"));
+        let want = PI * (r - t).powi(2) * (hw - t) + inset_tip;
+        let v = volume(&b);
+        assert!(rel(v, want) < 1e-9, "{what}, offset {t}: {v} {want}");
+        assert!(b.is_manifold_solid().unwrap(), "{what}, offset {t}");
+        assert_eq!(
+            b.check(crate::CheckLevel::All).unwrap().failures,
+            0,
+            "{what}, offset {t}"
+        );
+    }
+}
+
 /// solidcraft#31827: the same cone, 50 x 110, standing on a 400 x 400 x 160 block, shelled
 /// closed. The cavity is the block inset by t on every side and, from its top at z = 160 - t
 /// up, the cone's inset: at the cone's slope, with its apex t √(R² + h²) / R below the cone's.

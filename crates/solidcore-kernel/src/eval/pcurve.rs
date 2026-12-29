@@ -1541,8 +1541,12 @@ fn own_pcurve(c: &Curve2, [t0, t1]: [f64; 2]) -> Result<Curve2> {
     Ok(c.clone())
 }
 
-/// `c` cut exactly to `[t0, t1]` where that is less than its knot interval.
-fn cut(c: Curve2, [t0, t1]: [f64; 2]) -> Result<Curve2> {
+/// `c` cut exactly to `[t0, t1]` where that is less than its knot interval (a B-spline cut by
+/// knot insertion: the same curve over the smaller interval).
+///
+/// # Errors
+/// [`Error::Invalid`] for a pcurve with no interval, or an interval the cut cannot take.
+pub fn cut(c: Curve2, [t0, t1]: [f64; 2]) -> Result<Curve2> {
     let Some([a, b]) = c.interval() else {
         return Err(Error::Invalid("pcurve: no interval".into()));
     };

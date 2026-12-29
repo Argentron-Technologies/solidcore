@@ -2337,6 +2337,91 @@ impl BaseTreeMemo {
     }
 }
 
+/// What a base tree build reads, by content: the surface's digest and [`BaseTreeKey`] with
+/// whether there is a face in place of which one (the build reads its zone tolerance alone,
+/// which the kernel inputs hold).
+type ShelfKey = (
+    crate::geom::content::ContentId,
+    LazyPolarInputs,
+    bool,
+    BaseTreeScalarBits,
+    [bool; 2],
+);
+
+/// Not upstream: the decompositions of [`BaseTreeMemo`] by the surface's content
+/// ([`Surface::content_id`]), for the surfaces that are not copies of one value: an operation
+/// makes the faces it keeps anew under new identities, and each built the decomposition of the
+/// same net again (measured on real parts: nine tenths of that time). A hit gives what a fresh
+/// build gives. As in [`BaseTreeMemo`] the first build under a key is only noted and the second
+/// is kept. The last used is at the end; the first go past [`SHELF_BYTES`]. Kernels that share
+/// memos have one ([`crate::kernel::SharedMemos`]).
+#[derive(Debug, Default)]
+pub(crate) struct BaseTreeShelf {
+    kept: std::collections::VecDeque<(ShelfKey, BaseTreeKept, usize)>,
+    bytes: usize,
+}
+
+/// The most bytes (about) a [`BaseTreeShelf`] holds.
+const SHELF_BYTES: usize = 128 << 20;
+
+/// The most trees and notes a [`BaseTreeShelf`] holds.
+const SHELF_TREES: usize = 1 << 10;
+
+impl BaseTreeShelf {
+    /// What is kept under `key`: `None` when no build under it was seen.
+    fn get(&mut self, key: &ShelfKey) -> Option<BaseTreeKept> {
+        let at = self.kept.iter().rposition(|(k, _, _)| k == key)?;
+        let entry = self.kept.remove(at)?;
+        let kept = entry.1.clone();
+        self.kept.push_back(entry);
+        Some(kept)
+    }
+
+    /// Keeps `kept` under `key`, in place of what was kept.
+    fn put(&mut self, key: ShelfKey, kept: BaseTreeKept) {
+        if let Some((_, _, gone)) = self
+            .kept
+            .iter()
+            .rposition(|(k, _, _)| *k == key)
+            .and_then(|at| self.kept.remove(at))
+        {
+            self.bytes = self.bytes.saturating_sub(gone);
+        }
+        let bytes = match &kept {
+            BaseTreeKept::Noted => 0,
+            BaseTreeKept::Parts(parts) => parts.bytes(),
+        };
+        self.kept.push_back((key, kept, bytes));
+        self.bytes = self.bytes.saturating_add(bytes);
+        while self.bytes > SHELF_BYTES || self.kept.len() > SHELF_TREES {
+            let Some((_, _, gone)) = self.kept.pop_front() else {
+                break;
+            };
+            self.bytes = self.bytes.saturating_sub(gone);
+        }
+    }
+}
+
+impl BaseTreeParts {
+    /// About the bytes held: the nodes, their data, the patches and their nets.
+    fn bytes(&self) -> usize {
+        let nets = self.patches.iter().fold(0_usize, |n, p| {
+            n.saturating_add(p.bezier.as_ref().map_or(0, |_| 1 << 10))
+        });
+        self.tree
+            .nodes()
+            .len()
+            .saturating_mul(size_of::<TreeNode<()>>())
+            .saturating_add(
+                self.patches
+                    .len()
+                    .saturating_mul(size_of::<BezierPatch<()>>()),
+            )
+            .saturating_add(self.auxs.len().saturating_mul(size_of::<BezierAux2d<()>>()))
+            .saturating_add(nets)
+    }
+}
+
 /// Whether `surface`'s polar box is kept in its [`PolarMemo`]: B-spline, plane, cone,
 /// sphere and torus surfaces build it from their own value (their net, their own
 /// `EvaluateNormal`), as their continuity and boundary memos; the other kinds hold
@@ -2689,8 +2774,8 @@ impl<O: Copy + PartialEq> SurfaceCache<O> {
     }
 
     /// [`SurfaceCache::build_tree`] for a derived cache (`BuildTree(&sBezierBlock)`), the
-    /// tree taken from the surface's [`BaseTreeMemo`] when it keeps the one this build
-    /// would make.
+    /// tree taken from the surface's [`BaseTreeMemo`], else from the kernel's
+    /// [`BaseTreeShelf`], when either keeps the one this build would make.
     ///
     /// # Errors
     ///
@@ -2705,18 +2790,44 @@ impl<O: Copy + PartialEq> SurfaceCache<O> {
             k.check_cancelled(OP_BASE_TREE)?;
             return self.restore_base_tree(parts, *handle);
         }
+        // (another surface of this content may have had it built)
+        let shelf = || {
+            let shelf = k.caches.base_trees.as_ref()?;
+            Some(
+                shelf
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            )
+        };
+        let content = key.as_ref().and_then(|((inputs, face, scalars, net), _)| {
+            k.caches.base_trees.as_ref()?;
+            let id = self.surface.content_id()?;
+            Some((id, *inputs, face.is_some(), *scalars, *net))
+        });
+        let shelved = content
+            .as_ref()
+            .and_then(|content| shelf().and_then(|mut s| s.get(content)));
+        if let (Some((key, handle)), Some(BaseTreeKept::Parts(parts))) = (&key, &shelved) {
+            k.check_cancelled(OP_BASE_TREE)?;
+            self.restore_base_tree(parts, *handle)?;
+            let kept = BaseTreeKept::Parts(std::sync::Arc::clone(parts));
+            self.surface.base_tree_memo().put(key, kept);
+            return Ok(());
+        }
         k.work_counters.add_derived_cache_tree_build();
         self.build_tree(k, true)?;
         if let Some((key, handle)) = key {
             // (the first build under a key is noted, the second kept)
-            let parts = if kept.is_some() {
+            let parts = if kept.is_some() || shelved.is_some() {
                 self.base_tree_parts(handle)?
             } else {
                 None
             };
-            self.surface
-                .base_tree_memo()
-                .put(&key, parts.map_or(BaseTreeKept::Noted, BaseTreeKept::Parts));
+            let made = parts.map_or(BaseTreeKept::Noted, BaseTreeKept::Parts);
+            if let (Some(content), Some(mut shelf)) = (content, shelf()) {
+                shelf.put(content, made.clone());
+            }
+            self.surface.base_tree_memo().put(&key, made);
         }
         Ok(())
     }

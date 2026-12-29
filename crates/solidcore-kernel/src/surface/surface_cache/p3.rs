@@ -1593,6 +1593,75 @@ mod tests {
         assert_eq!(format!("{kept:?}"), third);
     }
 
+    /// Kernels sharing memos build the base tree of one content twice, whichever surfaces and
+    /// faces have it: later ones take the kept tree, which is the tree a kernel without them
+    /// builds. Another content, another face tolerance or no face has its own.
+    #[test]
+    fn surfaces_of_one_content_share_their_base_tree_between_faces() {
+        let sheet = |bend: f64| {
+            let net = (0..5)
+                .map(|i| {
+                    (0..4)
+                        .map(|j| {
+                            let (x, y) = (f64::from(i), f64::from(j));
+                            CPoint::new(x, y, bend * x * x - 0.2 * x * y, NOW)
+                        })
+                        .collect()
+                })
+                .collect();
+            let u = vec![0.0, 0.0, 0.0, 0.0, 0.4, 1.0, 1.0, 1.0, 1.0];
+            let v = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+            let nurb = NurbSurface::new(net, 3, 3, u, v).unwrap();
+            Surface::from(BSplineSurface::from_nurb(nurb, false))
+        };
+        let owned = |bend: f64, face: Option<(u64, f64)>| {
+            let mut s = sheet(bend);
+            if let Some((key, tol)) = face {
+                s.set_owner(Some(crate::geom::object::ObjectRef {
+                    type_code: crate::geom::assert_array::labels::FACE_TYPE,
+                    key: crate::geom::attribute::ObjectKey(key),
+                }));
+                s.set_owner_zone_tol_3d(Some(tol));
+            }
+            s
+        };
+        let made = |k: &Kernel, s: Surface| {
+            let domain = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
+            let mut c: SurfaceCache<i64> =
+                SurfaceCache::new(s, domain, SurfaceCacheOptions::default());
+            c.set_surface_handle(Some(7));
+            c.build_tree_for_derived_cache(k).unwrap();
+            assert!(c.tree().is_some_and(|t| !t.nodes().is_empty()));
+            format!("{c:?}")
+        };
+        let memos = crate::kernel::SharedMemos::default();
+        let (mut one, mut other) = (Kernel::default(), Kernel::default());
+        one.share_memos(&memos);
+        other.share_memos(&memos);
+        let built = || {
+            one.work_counters.derived_cache_tree_builds()
+                + other.work_counters.derived_cache_tree_builds()
+        };
+        for (i, (bend, face, builds)) in [
+            (0.3, Some((1, 1e-5)), 1),
+            (0.3, Some((2, 1e-5)), 2),
+            (0.3, Some((3, 1e-5)), 2),
+            (0.3, Some((4, 1e-5)), 2),
+            (0.3, Some((5, 2e-5)), 3),
+            (0.3, None, 4),
+            (0.31, Some((6, 1e-5)), 5),
+            (0.3, Some((7, 1e-5)), 5),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let k = if i % 2 == 0 { &one } else { &other };
+            let shared = made(k, owned(bend, face));
+            assert_eq!(built(), builds, "{i}");
+            assert_eq!(shared, made(&Kernel::default(), owned(bend, face)), "{i}");
+        }
+    }
+
     fn translated_plane(x: f64) -> Surface {
         let net = [0.0, 1.0]
             .into_iter()

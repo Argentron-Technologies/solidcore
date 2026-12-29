@@ -51,29 +51,72 @@ pub fn at1<T: Copy>(v: &[T], i: usize, zero: T) -> T {
 pub const IZ: Ivl = Ivl::new(0.0, 0.0);
 
 /// One piece's `Hm` table at a middle, as a [`MiddleMemo`] holds it.
-type MiddleTable = std::rc::Rc<Vec<[Ivl; 4]>>;
+type MiddleTable = std::sync::Arc<Vec<[Ivl; 4]>>;
 
 /// A memo of the homogeneous point derivatives at a piece's middle (`Hm` of
 /// [`partials_over_piece`], before any shift) for one net, keyed by the spans and the
 /// middle's bits. They read the net, the spans and the middle alone, so an enclosure that
 /// takes them from the memo is the one computed afresh, bit for bit. The certified line
 /// pass encloses the same box at its middle point and over the box, and again in its
-/// exclusion phase and drop, all at one middle (not upstream).
+/// exclusion phase and drop, all at one middle (not upstream). Threads may share one: which
+/// of them computed a table does not show in it.
 #[derive(Debug, Default)]
 pub(crate) struct MiddleMemo {
-    held: core::cell::RefCell<std::collections::HashMap<[u64; 4], MiddleTable>>,
+    held: std::sync::RwLock<std::collections::HashMap<[u64; 4], MiddleTable>>,
+    /// Whether it holds up to [`SHARED_MEMO_BYTES`] rather than [`MIDDLE_MEMO_CAP`] tables.
+    shared: bool,
+}
+
+impl MiddleMemo {
+    /// An empty memo for the solves of many lines on one net, on any thread.
+    pub(crate) fn shared() -> Self {
+        Self {
+            shared: true,
+            ..Self::default()
+        }
+    }
+
+    /// The bytes its tables hold (every table of one net is of one size).
+    pub(crate) fn held_bytes(&self) -> usize {
+        self.held.read().map_or(0, |held| Self::bytes_of(&held))
+    }
+
+    fn bytes_of(held: &std::collections::HashMap<[u64; 4], MiddleTable>) -> usize {
+        let table = held.values().next().map_or(0, |t| t.len());
+        held.len()
+            .saturating_mul(table)
+            .saturating_mul(size_of::<[Ivl; 4]>())
+    }
+
+    /// Whether it is full: emptied before the next table is kept.
+    fn is_full(&self, held: &std::collections::HashMap<[u64; 4], MiddleTable>) -> bool {
+        if self.shared {
+            Self::bytes_of(held) >= SHARED_MEMO_BYTES
+        } else {
+            held.len() >= MIDDLE_MEMO_CAP
+        }
+    }
 }
 
 impl Clone for MiddleMemo {
     /// A clone starts empty: the memo is a cache, not part of the value.
     fn clone(&self) -> Self {
-        Self::default()
+        Self {
+            shared: self.shared,
+            ..Self::default()
+        }
     }
 }
 
 /// The most middles a [`MiddleMemo`] holds; past it the memo is emptied and starts again
 /// (a bicubic piece's table is about 1 KiB).
 const MIDDLE_MEMO_CAP: usize = 1 << 11;
+
+/// The most bytes of tables a [`MiddleMemo::shared`] holds; past it the memo is emptied and
+/// starts again. A face with thousands of pieces asks for a table a piece for every line that
+/// misses it, so a memo of [`MIDDLE_MEMO_CAP`] was emptied within one line (measured: 63 to 87%
+/// of the tables made on three real parts had been made before).
+const SHARED_MEMO_BYTES: usize = 64 << 20;
 
 /// Exact zero interval check.
 #[inline]
@@ -431,21 +474,17 @@ pub(crate) fn partials_over_piece_memo(
         (_, None) => middle_derivatives(cn, ku, kv, um, vm, None),
         (_, Some(memo)) => {
             let key = [ku as u64, kv as u64, um.to_bits(), vm.to_bits()];
-            let held = memo
-                .held
-                .try_borrow()
-                .ok()
-                .and_then(|h| h.get(&key).cloned());
+            let held = memo.held.read().ok().and_then(|h| h.get(&key).cloned());
             if let Some(hm) = held {
                 (*hm).clone()
             } else {
                 let hm = middle_derivatives(cn, ku, kv, um, vm, None);
-                // (a borrow refused keeps nothing: the next enclosure computes it again)
-                if let Ok(mut held) = memo.held.try_borrow_mut() {
-                    if held.len() >= MIDDLE_MEMO_CAP {
+                // (a lock refused keeps nothing: the next enclosure computes it again)
+                if let Ok(mut held) = memo.held.write() {
+                    if memo.is_full(&held) {
                         held.clear();
                     }
-                    held.insert(key, std::rc::Rc::new(hm.clone()));
+                    held.insert(key, std::sync::Arc::new(hm.clone()));
                 }
                 hm
             }

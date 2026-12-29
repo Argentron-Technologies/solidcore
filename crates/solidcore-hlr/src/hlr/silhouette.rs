@@ -1,7 +1,8 @@
 //! Silhouettes of curved faces: the curves where the surface normal is perpendicular to the
 //! direction of sight. Recognised cylinders and cones give exact lines and spheres an exact
-//! circle; other surfaces are contoured on a chart grid, each point refined onto the curve,
-//! and the deviation of the chords from the curve is measured.
+//! circle; a ruled spline patch (of degree 1 one way) has one silhouette point on each of its
+//! lines, found in closed form; other surfaces are contoured on a chart grid, each point refined
+//! onto the curve, and the deviation of the chords from the curve is measured.
 
 // Moved from SolidCraft's `crates/geom/src/hlr` as it was, so the move reads line for line against
 // it: the pedantic restyling these would ask for waits for a change of its own. A comparison that
@@ -196,6 +197,9 @@ pub(crate) fn silhouettes(
     let Some(&(s, trim)) = parts.first() else {
         return;
     };
+    // Each face's boundary samples, taken once for all the curves trimmed to it.
+    let starts: Vec<std::cell::OnceCell<Vec<Vec3>>> =
+        parts.iter().map(|_| std::cell::OnceCell::new()).collect();
     let mut push = |curve: C3, acc: CurveAccuracy, turns: Vec<f64>| {
         // A traced curve's chords stand up to their deviation off the surface.
         let slack = match acc {
@@ -205,11 +209,12 @@ pub(crate) fn silhouettes(
             _ => 0.,
         };
         let mut ranges: Vec<[f64; 2]> = Vec::new();
-        for (s, trim) in parts {
+        for ((s, trim), starts) in parts.iter().zip(&starts) {
             if stop() {
                 return;
             }
-            ranges.extend(inside_ranges(&curve, s, trim, slack));
+            let starts = starts.get_or_init(|| trim.chord_starts());
+            ranges.extend(inside_ranges(&curve, s, trim, starts, slack));
         }
         ranges.sort_by(|a, b| a[0].total_cmp(&b[0]));
         let [t0, t1] = curve.domain();
@@ -311,8 +316,12 @@ pub(crate) fn silhouettes(
             let traced = if matches!(s, S3::Rev(_)) {
                 s.rev_silhouette(d)
             } else {
-                contour(s, trim, d)
-                    .into_iter()
+                let flat = if let Some((k, strips, breaks)) = s.ruled() {
+                    ruled(s, trim, d, k, &strips, &breaks)
+                } else {
+                    contour(s, trim, d)
+                };
+                flat.into_iter()
                     .map(|(curve, dev)| (curve, dev, Vec::new()))
                     .collect()
             };
@@ -344,7 +353,14 @@ pub(crate) fn join_tol(trim: &Trim) -> f64 {
 
 /// Parameter ranges of `c` whose points are inside the face, transitions found by bisection.
 /// `slack` is how far the curve itself may stand off the surface (a traced curve's chords).
-pub(crate) fn inside_ranges(c: &C3, s: &S3, trim: &Trim, slack: f64) -> Vec<[f64; 2]> {
+/// `starts` are the face's boundary samples ([`Trim::chord_starts`]).
+pub(crate) fn inside_ranges(
+    c: &C3,
+    s: &S3,
+    trim: &Trim,
+    starts: &[Vec3],
+    slack: f64,
+) -> Vec<[f64; 2]> {
     let [t0, t1] = c.domain();
     let n = 256;
     let mut hint = None;
@@ -373,10 +389,22 @@ pub(crate) fn inside_ranges(c: &C3, s: &S3, trim: &Trim, slack: f64) -> Vec<[f64
         .collect();
     let near = 0.02 * (trim.hi - trim.lo).len();
     let closest = Closest::new(c);
+    // A boundary point further than `near` from the box of a line or polyline is further from
+    // the curve too (to a hair, for rounding): it is passed over unmeasured.
+    let reach = near * (1. + 1e-9) + 1e-12 * (1. + (trim.hi - trim.lo).len());
+    let bounds = match c {
+        C3::Line { a, b } => Some((a.min(*b), a.max(*b))),
+        C3::Polyline(pts) => pts.split_first().map(|(first, rest)| {
+            rest.iter()
+                .fold((*first, *first), |(lo, hi), p| (lo.min(*p), hi.max(*p)))
+        }),
+        _ => None,
+    };
     ts.extend(
-        trim.chord_starts()
+        starts
             .iter()
             .step_by(4)
+            .filter(|q| bounds.is_none_or(|(lo, hi)| box_dist(**q, lo, hi) <= reach))
             .filter_map(|q| closest.param(*q).filter(|t| c.at(*t).dist(*q) <= near)),
     );
     ts.retain(|t| *t >= t0 && *t <= t1);
@@ -618,7 +646,240 @@ pub(crate) fn closest_param(c: &C3, p: Vec3) -> Option<f64> {
     }
 }
 
-/// Zero set of `normal . d` on a chart grid over the face's chart box.
+/// Samples of the parameter along a ruled strip's boundary curves per knot span of it.
+const RULED_SAMPLES: usize = 16;
+/// Most halvings of a ruled silhouette's chord.
+const RULED_HALVINGS: usize = 16;
+/// Most points of one ruled silhouette.
+const RULED_POINTS: usize = 1 << 16;
+
+/// Silhouettes of a ruled spline patch ([`S3::ruled`]), exactly, strip by strip. On a strip the
+/// point at `x` along and `s` across is `A(x) + s (B(x) - A(x))` (its boundary curves `A`, `B`,
+/// reparametrised across the strip: the patch's weights only move a point along its line), so
+/// its normal `(A' + s (B' - A')) x (B - A)` is linear in `s`, and so is `normal . d`:
+/// `(1 - s) g0(x) + s g1(x)` with `g0 = (A' x (B - A)) . d` and `g1 = (B' x (B - A)) . d`. Each
+/// line holds one silhouette point, at `s = g0 / (g0 - g1)`, where `g0` and `g1` have opposite
+/// signs; the silhouette runs from where one of them is zero (a strip's side) to where one is
+/// zero again (or the chart box ends), and where both are zero at once (a developable strip:
+/// the tangent plane is one along the line) the whole line is the silhouette. The zeros of
+/// `g0` and `g1` are found by bisection between samples ([`RULED_SAMPLES`] per knot span), each
+/// run is sampled on the same parameters, and chords are halved until their middle's exact point
+/// is within 1e-5 of the face's size of them; the largest such distance is the deviation.
+fn ruled(s: &S3, trim: &Trim, d: Vec3, k: usize, strips: &[f64], breaks: &[f64]) -> Vec<(C3, f64)> {
+    let Some((lo, hi)) = trim.uv_bounds() else {
+        return Vec::new();
+    };
+    let dom = s.domain();
+    let x = 1 - k;
+    let (Some(dx), Some(&lx), Some(&hx)) = (dom.get(x), lo.get(x), hi.get(x)) else {
+        return Vec::new();
+    };
+    let (x0, x1) = (lx.max(dx[0]), hx.min(dx[1]));
+    if !(x1 > x0) {
+        return Vec::new();
+    }
+    let size = (trim.hi - trim.lo).len();
+    let target = 1e-5 * size;
+    let uv = |a: f64, y: f64| if k == 1 { [a, y] } else { [y, a] };
+    let along = |a: f64, y: f64| {
+        let (su, sv) = s.partials(uv(a, y));
+        if k == 1 {
+            su
+        } else {
+            sv
+        }
+    };
+    // The chart closes on itself along the strips' direction (a closed spline's seam).
+    let close = 1e-9 * (1. + size);
+    let closed = strips
+        .iter()
+        .all(|y| s.point(uv(x0, *y)).dist(s.point(uv(x1, *y))) <= close);
+    let mut out = Vec::new();
+    for w in strips.windows(2) {
+        let (Some(&y0), Some(&y1)) = (w.first(), w.get(1)) else {
+            continue;
+        };
+        // The strip's two boundary curves and the signs that place its silhouette.
+        let g = |a: f64| -> Option<(f64, f64, Vec3, Vec3)> {
+            let (pa, pb) = (s.point(uv(a, y0)), s.point(uv(a, y1)));
+            let e = pb - pa;
+            let (g0, g1) = (along(a, y0).cross(e).dot(d), along(a, y1).cross(e).dot(d));
+            (g0.is_finite() && g1.is_finite() && pa.is_finite() && pb.is_finite())
+                .then_some((g0, g1, pa, pb))
+        };
+        let point = |a: f64| -> Option<Vec3> {
+            let (g0, g1, pa, pb) = g(a)?;
+            let t = if g0 == g1 {
+                0.
+            } else {
+                (g0 / (g0 - g1)).clamp(0., 1.)
+            };
+            Some(pa + (pb - pa) * t)
+        };
+        // Sample parameters: the knots in the chart box and RULED_SAMPLES per span between.
+        let mut xs: Vec<f64> = Vec::new();
+        let cuts: Vec<f64> = std::iter::once(x0)
+            .chain(breaks.iter().copied().filter(|b| *b > x0 && *b < x1))
+            .chain(std::iter::once(x1))
+            .collect();
+        for c in cuts.windows(2) {
+            let (Some(&a), Some(&b)) = (c.first(), c.get(1)) else {
+                continue;
+            };
+            for i in 0..RULED_SAMPLES {
+                xs.push(a + (b - a) * i as f64 / RULED_SAMPLES as f64);
+            }
+        }
+        xs.push(x1);
+        let Some(vals) = xs.iter().map(|a| g(*a)).collect::<Option<Vec<_>>>() else {
+            continue;
+        };
+        // Where g0 (j = 0) or g1 (1) changes sign, by bisection.
+        let root = |a: f64, b: f64, j: usize| {
+            let f = |t: f64| g(t).map(|v| if j == 0 { v.0 } else { v.1 });
+            let (mut lo, mut hi) = (a, b);
+            let pos = f(a).is_some_and(|v| v > 0.);
+            for _ in 0..60 {
+                let mid = 0.5 * (lo + hi);
+                match f(mid) {
+                    Some(v) if (v > 0.) == pos => lo = mid,
+                    Some(_) => hi = mid,
+                    None => break,
+                }
+            }
+            0.5 * (lo + hi)
+        };
+        let side = |v: &(f64, f64, Vec3, Vec3)| [v.0 > 0., v.1 > 0.];
+        // Events: (parameter, which sign flips), in order.
+        let mut events: Vec<(f64, usize)> = Vec::new();
+        for (i, (va, vb)) in vals.iter().zip(vals.iter().skip(1)).enumerate() {
+            let (Some(&a), Some(&b)) = (xs.get(i), xs.get(i + 1)) else {
+                continue;
+            };
+            let (sa, sb) = (side(va), side(vb));
+            let mut here: Vec<(f64, usize)> = (0..2)
+                .filter(|j| sa.get(*j) != sb.get(*j))
+                .map(|j| (root(a, b, j), j))
+                .collect();
+            here.sort_by(|p, q| p.0.total_cmp(&q.0));
+            events.extend(here);
+        }
+        // The runs where the signs differ, between events, and lines where both flip at once
+        // with equal signs on either side.
+        let eps = 1e-12 * (x1 - x0);
+        let opposite = |sg: [bool; 2]| sg[0] != sg[1];
+        let Some(first) = vals.first() else {
+            continue;
+        };
+        let mut signs = side(first);
+        let mut runs: Vec<[f64; 2]> = Vec::new();
+        let mut start = opposite(signs).then_some(x0);
+        let mut i = 0;
+        while let Some(&(at, j)) = events.get(i) {
+            // Flips at one parameter, to rounding, are one event.
+            let mut flips = vec![j];
+            while let Some(&(next, jn)) = events.get(i + flips.len()) {
+                if next - at > eps {
+                    break;
+                }
+                flips.push(jn);
+            }
+            i += flips.len();
+            let before = signs;
+            for f in &flips {
+                if let Some(sg) = signs.get_mut(*f) {
+                    *sg = !*sg;
+                }
+            }
+            match (opposite(before), opposite(signs)) {
+                (false, true) => start = Some(at),
+                (true, false) => {
+                    if let Some(a) = start.take() {
+                        runs.push([a, at]);
+                    }
+                }
+                (false, false) if before != signs => {
+                    // Both flipped together: the line itself.
+                    if let Some((_, _, pa, pb)) = g(at) {
+                        if pa.dist(pb) > 0. {
+                            out.push((C3::Line { a: pa, b: pb }, 0.));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(a) = start {
+            runs.push([a, x1]);
+        }
+        // Each run sampled, its chords halved until they stand within the target of the curve.
+        let mut traced: Vec<(Vec<(f64, Vec3)>, f64)> = Vec::new();
+        for [a, b] in runs {
+            let mut pts: Vec<(f64, Vec3)> = std::iter::once(a)
+                .chain(xs.iter().copied().filter(|t| *t > a && *t < b))
+                .chain(std::iter::once(b))
+                .filter_map(|t| point(t).map(|p| (t, p)))
+                .collect();
+            let mut dev = 0f64;
+            for _ in 0..RULED_HALVINGS {
+                let mut next = Vec::new();
+                let mut split = false;
+                dev = 0.;
+                for (pa, pb) in pts.iter().zip(pts.iter().skip(1)) {
+                    next.push(*pa);
+                    let m = 0.5 * (pa.0 + pb.0);
+                    let Some(q) = point(m) else {
+                        continue;
+                    };
+                    let off = q.dist_to_segment(pa.1, pb.1);
+                    if off > target && pts.len() + next.len() < RULED_POINTS {
+                        next.push((m, q));
+                        split = true;
+                    } else {
+                        dev = dev.max(off);
+                    }
+                }
+                if let Some(last) = pts.last() {
+                    next.push(*last);
+                }
+                pts = next;
+                if !split {
+                    break;
+                }
+            }
+            if pts.len() >= 2 {
+                traced.push((pts, dev));
+            }
+        }
+        // Across a closed chart's seam a run that ends at its end goes on from its start.
+        if closed && traced.len() >= 2 {
+            let joins = traced
+                .first()
+                .and_then(|(p, _)| p.first())
+                .is_some_and(|q| q.0 <= x0)
+                && traced
+                    .last()
+                    .and_then(|(p, _)| p.last())
+                    .is_some_and(|q| q.0 >= x1);
+            if joins {
+                let mut runs = std::mem::take(&mut traced).into_iter();
+                let head = runs.next();
+                traced = runs.collect();
+                if let (Some((head, dh)), Some((tail, dt))) = (head, traced.last_mut()) {
+                    tail.extend(head.into_iter().skip(1));
+                    *dt = dt.max(dh);
+                }
+            }
+        }
+        for (pts, dev) in traced {
+            out.push((C3::Polyline(pts.into_iter().map(|(_, p)| p).collect()), dev));
+        }
+    }
+    out
+}
+
+/// Zero set of `normal . d` on a chart grid over the face's chart box, carried across a closed
+/// end of the chart (a seam) as across any other grid line.
 fn contour(s: &S3, trim: &Trim, d: Vec3) -> Vec<(C3, f64)> {
     let Some((lo, hi)) = trim.uv_bounds() else {
         return Vec::new();
@@ -636,11 +897,60 @@ fn contour(s: &S3, trim: &Trim, d: Vec3) -> Vec<(C3, f64)> {
             lo[1] + (hi[1] - lo[1]) * j as f64 / g as f64,
         ]
     };
-    let f = |p: [f64; 2]| s.normal(p).map_or(f64::NAN, |n| n.dot(d));
-    let vals: Vec<f64> = (0..=g)
+    // Whether the chart closes on itself across the grid in u (k = 0) or v (1): its two end
+    // lines are one line on the surface (a closed spline's seam), to rounding of the face's
+    // size. Across such a seam the contour carries on from one end of the chart to the other.
+    let size = 1e-9 * (1. + (trim.hi - trim.lo).len());
+    let closes = |k: usize| {
+        (0..=g).all(|m| {
+            let (a, b) = if k == 0 {
+                (uv(0, m), uv(g, m))
+            } else {
+                (uv(m, 0), uv(m, g))
+            };
+            s.point(a).dist(s.point(b)) <= size
+        })
+    };
+    let closed = [closes(0), closes(1)];
+    // A chart point past a closed end, brought round to the point it is on the surface.
+    let wrap = |p: [f64; 2]| {
+        let mut q = p;
+        for (k, x) in q.iter_mut().enumerate() {
+            let (Some(&c), Some(&a), Some(&b)) = (closed.get(k), lo.get(k), hi.get(k)) else {
+                continue;
+            };
+            if c && *x < a {
+                *x += b - a;
+            } else if c && *x > b {
+                *x -= b - a;
+            }
+        }
+        q
+    };
+    let f = |p: [f64; 2]| s.normal(wrap(p)).map_or(f64::NAN, |n| n.dot(d));
+    let mut vals: Vec<f64> = (0..=g)
         .flat_map(|j| (0..=g).map(move |i| (i, j)))
         .map(|(i, j)| f(uv(i, j)))
         .collect();
+    // On a closed end the samples at the two ends are one point, and take one value: the
+    // chart's normals there are one-sided and differ by rounding, so a silhouette along the
+    // seam, where `normal . d` is zero, would be seen changing sign on neither side. With one
+    // value it changes sign on exactly one side of the seam and is traced there.
+    for (k, _) in closed.iter().enumerate().filter(|(_, c)| **c) {
+        for m in 0..=g {
+            let (from, to) = if k == 0 {
+                (m * (g + 1), m * (g + 1) + g)
+            } else {
+                (m, g * (g + 1) + m)
+            };
+            if let Some(v) = vals.get(from).copied() {
+                if let Some(slot) = vals.get_mut(to) {
+                    *slot = v;
+                }
+            }
+        }
+    }
+    let vals = vals;
     let val = |i: usize, j: usize| vals.get(j * (g + 1) + i).copied().unwrap_or(f64::NAN);
     let zero = |a: [f64; 2], b: [f64; 2], fa: f64| -> [f64; 2] {
         let (mut lo, mut hi, mut flo) = (a, b, fa);
@@ -742,7 +1052,7 @@ fn contour(s: &S3, trim: &Trim, d: Vec3) -> Vec<(C3, f64)> {
             .iter()
             .filter_map(|id| points.get(id).copied())
             .collect();
-        let pts: Vec<Vec3> = uvs.iter().map(|p| s.point(*p)).collect();
+        let pts: Vec<Vec3> = uvs.iter().map(|p| s.point(wrap(*p))).collect();
         // Deviation: refine each chord's midpoint onto the curve across the chord.
         let mut dev = 0f64;
         for (w, q) in uvs.windows(2).zip(pts.windows(2)) {
@@ -757,7 +1067,7 @@ fn contour(s: &S3, trim: &Trim, d: Vec3) -> Vec<(C3, f64)> {
             if fx.is_nan() || fy.is_nan() || (fx > 0.) == (fy > 0.) {
                 continue;
             }
-            let exact = s.point(zero(x, y, fx));
+            let exact = s.point(wrap(zero(x, y, fx)));
             dev = dev.max(exact.dist_to_segment(*pa, *pb));
         }
         out.push((C3::Polyline(pts), dev));

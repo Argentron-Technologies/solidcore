@@ -18,11 +18,14 @@
 //! tolerances the search solves to. Any other blend (a curved or a sloped wall, a spline edge, a
 //! rail rolled onto another face, a varying radius) has no [`BandReach`] and is searched.
 
-use super::ball_regular::{constant_radii, rolls_a_ball, section_symmetry, SectionSymmetry};
+use super::ball_regular::{
+    constant_radii, rolls_a_ball, section_symmetry, straight_hull, SectionSymmetry,
+};
 use super::SolverObject;
 use crate::curve::curve::CurveKind;
 use crate::error::Result;
-use crate::math::{Point3, Vec3};
+use crate::geom::extent3d::Extent3d;
+use crate::math::{Point3, Vec3, EFF_ZERO};
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::edgeuse::p1 as eu;
 use crate::topology::{edge, Brep};
@@ -91,6 +94,9 @@ pub(super) struct BandReach {
     tolerance: f64,
     /// Where the edge lies.
     edge: Hull,
+    /// A box proved to hold the edge, where one is known: a short arc's is far smaller than the
+    /// disc of its circle.
+    around: Option<Extent3d>,
 }
 
 impl BandReach {
@@ -161,22 +167,58 @@ impl BandReach {
                     },
                 ))
             }
+            // the same edges kept as splines, as a kernel is given them by most sketches:
+            // `section_symmetry` proves the curve straight, or a circle about the axis
+            (Some(SectionSymmetry::Translational), CurveKind::BSpline(_)) => {
+                straight_hull(&curve, &ivl).and_then(|ends| {
+                    width_between_planes(faces, ends, radius, slack)
+                        .map(|width| (width, Hull { ends, radius: 0.0 }))
+                })
+            }
+            (Some(SectionSymmetry::Rotational { center, axis }), CurveKind::BSpline(_)) => {
+                let on = curve.evaluate_point(k, ivl.min())?;
+                let center = center + axis * (on - center).dot(axis);
+                let rim = on.distance(center);
+                rim_of_a_round_wall(faces, center, axis, rim, slack).then_some((
+                    radius,
+                    Hull {
+                        ends: [center; 2],
+                        radius: rim,
+                    },
+                ))
+            }
             _ => None,
         };
-        Ok(found.map(|(width, edge)| Self {
+        let Some((width, edge)) = found else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
             radius,
             width,
             tolerance: base.approx_tol_3d,
             edge,
+            around: curve.certified_bounding_box(k, &ivl)?,
         }))
     }
 
     /// Whether the two bands are proved not to meet at any size up to the one they have: their
     /// edges lie farther apart than twice both widths, twice what the proof needs. `false` for
-    /// two sizes, and where nothing is proved.
+    /// two sizes, and where nothing is proved. Sizes a rounding apart (two chamfers', each worked
+    /// out from its own walls) are one size, by the search's own measure.
     pub(super) fn apart_from(&self, other: &Self) -> bool {
         let reach = 2.0 * (self.width + other.width) + self.tolerance + other.tolerance;
-        self.radius.to_bits() == other.radius.to_bits() && self.edge.gap(&other.edge) > reach
+        (self.radius - other.radius).abs() <= EFF_ZERO * (1.0 + self.radius.min(other.radius))
+            && self.gap(other) > reach
+    }
+
+    /// A lower bound of the distance between the two edges: the larger of their hulls' and their
+    /// boxes'.
+    fn gap(&self, other: &Self) -> f64 {
+        let boxes = match (&self.around, &other.around) {
+            (Some(a), Some(b)) => a.min_distance(b),
+            _ => 0.0,
+        };
+        self.edge.gap(&other.edge).max(boxes)
     }
 }
 
@@ -284,11 +326,27 @@ mod tests {
                 ends: point([[0.0, y, 0.0], [10.0, y, 0.0]]),
                 radius: 0.0,
             },
+            around: None,
         };
         assert!(!reach(0.0, 1.0).apart_from(&reach(2.0, 1.0)));
         assert!(!reach(0.0, 1.0).apart_from(&reach(4.0, 1.0)));
         assert!(reach(0.0, 1.0).apart_from(&reach(4.01, 1.0)));
         assert!(!reach(0.0, 1.0).apart_from(&reach(40.0, 1.5)));
+        assert!(reach(0.0, 1.0).apart_from(&reach(40.0, 1.0_f64.next_up())));
         assert!(!reach(0.0, 1.0).apart_from(&reach(f64::NAN, 1.0)));
+        // two short arcs far apart on circles whose discs overlap
+        let arc = |x: f64| BandReach {
+            edge: Hull {
+                ends: point([[0.0; 3]; 2]),
+                radius: 100.0,
+            },
+            around: Some(Extent3d::from_points(
+                Point3::new(x, 0.0, 0.0),
+                Point3::new(x + 1.0, 1.0, 0.0),
+            )),
+            ..reach(0.0, 1.0)
+        };
+        assert!(arc(0.0).apart_from(&arc(90.0)));
+        assert!(!arc(0.0).apart_from(&arc(4.0)));
     }
 }

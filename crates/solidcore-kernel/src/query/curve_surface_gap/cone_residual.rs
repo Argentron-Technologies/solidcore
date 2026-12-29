@@ -906,8 +906,15 @@ impl Setup<'_> {
             let w = 2.0 * Self::snap_window(c);
             out.extend([c - w, c + w]);
         }
+        // the table's turn windows likewise at twice theirs: `w` holds `8 u |c|`, so `c ± 2 w`
+        // rounded is past `c ± w` rounded (each rounding under `u |c|`), however narrow the
+        // table. A window over a table of a tiny sweep (a chamfer's cone along an arc of a
+        // twentieth of a degree: `w` about 5e-11 at `c = 0.5`) cut a relative `1e-6` past `w`
+        // was cut at `c ± w` itself, so the piece next to it met the window and took the
+        // turned angle, a whole table's sweep off, over its whole width: the net proved as far
+        // off the cone as the sweep is long.
         for c in self.knot_ends {
-            let w = self.turn_window(c) * (1.0 + 1.0e-6) + 1.0e-300;
+            let w = 2.0 * self.turn_window(c);
             out.extend([c - w, c + w]);
         }
         out

@@ -421,7 +421,7 @@ pub(crate) struct NetSurface<'d> {
     ends: EndContinuation,
     offset: Option<Ivl>,
     far_from_origin: bool,
-    memo: Box<MiddleMemo>,
+    memo: std::sync::Arc<MiddleMemo>,
     def: Option<Box<DefinitionBase<'d>>>,
 }
 
@@ -434,10 +434,10 @@ pub(crate) struct DefinitionBase<'d> {
     face: RefCell<crate::blend::fillet_section::definition_box::GnDefFace<'d>>,
 }
 
-/// Not upstream: a [`NetSurface`]'s data for [`Ahead`]'s workers, without its memo (which
-/// is the caller's thread's alone). Taken on the caller's thread before the workers start
-/// ([`NetCopies::prime`]); each worker builds its own net from it once, its memo empty: an
-/// enclosure through a memo is the one worked out afresh, bit for bit ([`NetSurface`]).
+/// Not upstream: a [`NetSurface`]'s data for [`Ahead`]'s workers, with its memo. Taken on the
+/// caller's thread before the workers start ([`NetCopies::prime`]); each worker builds its own
+/// net from it once, all on the one memo: an enclosure through a memo is the one worked out
+/// afresh, bit for bit ([`NetSurface`]).
 struct NetCopies {
     seed: std::sync::OnceLock<NetSeed>,
 }
@@ -449,6 +449,7 @@ struct NetSeed {
     ends: EndContinuation,
     offset: Option<Ivl>,
     far_from_origin: bool,
+    memo: std::sync::Arc<MiddleMemo>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -479,6 +480,7 @@ impl NetCopies {
             ends: net.ends,
             offset: net.offset,
             far_from_origin: net.far_from_origin,
+            memo: std::sync::Arc::clone(&net.memo),
         });
     }
 
@@ -500,7 +502,7 @@ impl NetCopies {
                     ends: seed.ends,
                     offset: seed.offset,
                     far_from_origin: seed.far_from_origin,
-                    memo: Box::default(),
+                    memo: std::sync::Arc::clone(&seed.memo),
                     def: None,
                 },
             };
@@ -553,7 +555,7 @@ impl<'d> NetSurface<'d> {
             ends,
             offset: None,
             far_from_origin,
-            memo: Box::default(),
+            memo: std::sync::Arc::default(),
             def: None,
         }
         .probed(k, surface, probe)
@@ -620,7 +622,7 @@ impl<'d> NetSurface<'d> {
             ends: EndContinuation::default(),
             offset: Some(Ivl::from(d)),
             far_from_origin,
-            memo: Box::default(),
+            memo: std::sync::Arc::default(),
             def: None,
         }))
     }
@@ -684,7 +686,7 @@ impl<'d> NetSurface<'d> {
             ends: EndContinuation::default(),
             offset: Some(Ivl::from(d)),
             far_from_origin,
-            memo: Box::default(),
+            memo: std::sync::Arc::default(),
             def: Some(Box::new(DefinitionBase {
                 k,
                 face: RefCell::new(face),
@@ -795,7 +797,7 @@ impl<'d> NetSurface<'d> {
                 ends: self.ends,
                 offset: None,
                 far_from_origin,
-                memo: Box::default(),
+                memo: std::sync::Arc::default(),
                 def: None,
             },
             slack,
@@ -6047,7 +6049,7 @@ fn past_end_slack(tw: &[[Ivl; 3]], net: &Nurbs, [ku, kv]: &[Vec<f64>; 2]) -> Opt
         ends: EndContinuation::default(),
         offset: None,
         far_from_origin: is_far_from_origin(net),
-        memo: Box::default(),
+        memo: std::sync::Arc::default(),
         def: None,
     };
     let w = V3 {
@@ -8351,7 +8353,7 @@ impl TrimPair {
                 ends: self.net.ends,
                 offset: None,
                 far_from_origin,
-                memo: Box::default(),
+                memo: std::sync::Arc::default(),
                 def: None,
             },
             net_digest,
@@ -14084,7 +14086,7 @@ mod tests {
             ends: EndContinuation::default(),
             offset: None,
             far_from_origin: is_far_from_origin(net),
-            memo: Box::default(),
+            memo: std::sync::Arc::default(),
             def: None,
         };
         let mid = |v: V3<Ivl>| crate::math::Vec3::new(v.x.mid(), v.y.mid(), v.z.mid());

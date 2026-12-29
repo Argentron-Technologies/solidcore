@@ -24,7 +24,9 @@ use solidcore::topology::brep::p3::{brep_copy, brep_copy_mapped};
 use solidcore::topology::brep::primitive_outward::{is_outward_primitive, Template};
 use solidcore::topology::brep::sheet::turn_over_sheet;
 use solidcore::topology::brep::validation::{check_brep, BrepCheck, CheckLevel};
-use solidcore::topology::brep::{is_outward_solid, valid_and_outward_failure, SolidTest};
+use solidcore::topology::brep::{
+    is_outward_solid, valid_and_outward_failure, validity_failure, SolidTest,
+};
 use solidcore::topology::brep_cache::{make_brep_cache, BrepCache, CacheObject, CacheSource};
 use solidcore::topology::edgeuse::p1 as edgeuse_p1;
 use solidcore::topology::face::p2 as face_p2;
@@ -74,6 +76,9 @@ pub(crate) struct Held {
     /// builds its result on a copy reads it with the copy and installs the result only while it
     /// is the same ([`Body::copy_counted`], [`Body::take_from_unchanged`]).
     edits: u64,
+    /// Not upstream: the B-rep's write stamps when it passed [`validity_failure`]. It is that
+    /// B-rep while its stamps are the same ([`Body::validity_failure`]).
+    valid_at: Option<solidcore::topology::WriteStamps>,
 }
 
 /// The B-rep cache (`SM_OC_BREP`, the trees a ray's solve walks) of a body's B-rep, with the
@@ -589,7 +594,39 @@ impl Body {
             trusted_record: false,
             rays: None,
             edits: 0,
+            valid_at: None,
         }))
+    }
+
+    /// Not upstream: this body, its B-rep having passed [`validity_failure`] when its write
+    /// stamps were `at`.
+    pub(crate) fn with_valid_at(self, at: Option<solidcore::topology::WriteStamps>) -> Body {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .valid_at = at;
+        self
+    }
+
+    /// Not upstream: whether the B-rep is the one that passed [`validity_failure`], nothing
+    /// written to it since.
+    pub(crate) fn passed_validity(&self) -> bool {
+        let held = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        held.valid_at
+            .as_ref()
+            .is_some_and(|at| *at == held.brep.write_stamps())
+    }
+
+    /// Not upstream: the kernel's [`validity_failure`] of this body, run on a copy; not run
+    /// again on a union's result that passed it as it was made and was not written to since.
+    ///
+    /// # Errors
+    /// Those of the check, and of [`measure_body`].
+    pub fn validity_failure(&self) -> Result<Option<SolidTest>> {
+        if !self.is_poisoned() && self.passed_validity() {
+            return Ok(None);
+        }
+        measure_body("check_valid", self, validity_failure)
     }
 
     /// A body a kernel constructor has just built from `t`, unproved: an operation that first
@@ -604,6 +641,7 @@ impl Body {
             trusted_record: false,
             rays: None,
             edits: 0,
+            valid_at: None,
         }))
     }
 
@@ -763,6 +801,7 @@ impl Body {
             trusted_record,
             rays: None,
             edits: 0,
+            valid_at: None,
         }));
         Ok((copy, edits))
     }

@@ -2708,6 +2708,146 @@ pub(crate) fn unfolded_surface(s: &BSurface, tol: f64) -> Option<(BSurface, usiz
     ))
 }
 
+/// Most rounds of [`refined_net`], each halving every span along a direction whose control lines
+/// turn back: 2^6 spans for each one the file wrote.
+const MAX_NET_REFINEMENTS: usize = 6;
+
+/// `line` (homogeneous control points on `knots`) with knot `t` inserted once (Boehm's
+/// algorithm, Piegl and Tiller, The NURBS Book, A5.1): the same curve on one more knot. `None`
+/// where `t` is not strictly inside the knots' range or is already a knot of full multiplicity.
+fn insert_knot(knots: &[f64], line: &[[f64; 4]], t: f64) -> Option<(Vec<f64>, Vec<[f64; 4]>)> {
+    let n = line.len().checked_sub(1)?;
+    let p = knots.len().checked_sub(line.len() + 1)?;
+    let (lo, hi) = (*knots.get(p)?, *knots.get(n + 1)?);
+    if !(lo < t && t < hi) {
+        return None;
+    }
+    // The span: knots[k] <= t < knots[k + 1], p <= k <= n.
+    let k = (p..=n).rev().find(|&k| knots.get(k).is_some_and(|&x| x <= t))?;
+    let s = knots.iter().filter(|&&x| x == t).count();
+    if s >= p {
+        return None;
+    }
+    let mut out = Vec::new();
+    for i in 0..=n + 1 {
+        let q = if i + p <= k {
+            *line.get(i)?
+        } else if i + s <= k {
+            let (ui, uip) = (*knots.get(i)?, *knots.get(i + p)?);
+            let a = (t - ui) / (uip - ui);
+            let (pi, pm) = (line.get(i)?, line.get(i.checked_sub(1)?)?);
+            let ([px, py, pz, pw], [mx, my, mz, mw]) = (*pi, *pm);
+            let mix = |x: f64, y: f64| a * x + (1.0 - a) * y;
+            [mix(px, mx), mix(py, my), mix(pz, mz), mix(pw, mw)]
+        } else {
+            *line.get(i.checked_sub(1)?)?
+        };
+        out.push(q);
+    }
+    let new_knots = knots.iter().take(k + 1).copied().chain([t]).chain(knots.iter().skip(k + 1).copied()).collect();
+    Some((new_knots, out))
+}
+
+/// Whether any of `lines` turns back on itself ([`step_turns_back_from`]).
+fn any_turns_back(lines: &[Vec<[f64; 4]>]) -> bool {
+    lines.iter().any(|l| step_turns_back_from(l, 0).is_some())
+}
+
+/// The mid-parameter of every span of `knots` (between distinct knots), in order.
+fn span_middles(knots: &[f64]) -> Vec<f64> {
+    knots
+        .windows(2)
+        .filter_map(|w| match w {
+            [a, b] if a < b => Some(0.5 * (a + b)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// `rows` (each a line of homogeneous control points along `knots`) with every one of `ts`
+/// inserted into each of them; `None` where an insertion cannot be made.
+fn refine_lines(knots: &[f64], rows: &[Vec<[f64; 4]>], ts: &[f64]) -> Option<(Vec<f64>, Vec<Vec<[f64; 4]>>)> {
+    let mut knots = knots.to_vec();
+    let mut rows = rows.to_vec();
+    for &t in ts {
+        let mut next_knots = None;
+        let mut next = Vec::new();
+        for r in &rows {
+            let (k, l) = insert_knot(&knots, r, t)?;
+            next_knots = Some(k);
+            next.push(l);
+        }
+        knots = next_knots?;
+        rows = next;
+    }
+    Some((knots, rows))
+}
+
+fn transposed_net(rows: &[Vec<[f64; 4]>]) -> Vec<Vec<[f64; 4]>> {
+    let nv = rows.first().map_or(0, Vec::len);
+    (0..nv).map(|j| rows.iter().filter_map(|r| r.get(j).copied()).collect()).collect()
+}
+
+/// A spline surface whose control net turns back on itself along its rows or columns (more than
+/// [`TURNS_BACK_DEGREES`] between two steps), refined by knot insertion until it does not: the
+/// same surface, exactly, on a finer net. A net is a coarse picture of its surface and converges
+/// to it under refinement (Piegl and Tiller, The NURBS Book, 5.3; Cohen, Lyche and Riesenfeld
+/// 1980), so a zigzag of the net's own that the surface does not have goes away, and only a surface
+/// that folds keeps one. An exporter's approximation of a blend or an offset is written on nets
+/// that zigzag by millimetres across a smooth surface; the kernel's check reads such a net as one
+/// that "doubles back on itself" (`SmBSplineSurface` test 5).
+///
+/// Each round halves every span along each direction whose lines still turn back, up to
+/// [`MAX_NET_REFINEMENTS`] rounds and [`MAX_SPLINE_POINTS`] points. `None` where the net does not
+/// turn back, or still does when refinement stops (the surface is left as the file wrote it).
+pub(crate) fn refined_net(s: &BSurface) -> Option<(BSurface, usize)> {
+    let (u_knots, v_knots, original, rational): (&Vec<f64>, &Vec<f64>, Vec<Vec<[f64; 4]>>, bool) = match s {
+        BSurface::Spline { u_knots, v_knots, points } => {
+            (u_knots, v_knots, points.iter().map(|r| r.iter().map(|p| [p[0], p[1], p[2], 1.0]).collect()).collect(), false)
+        }
+        BSurface::RationalSpline { u_knots, v_knots, homogeneous } => (u_knots, v_knots, homogeneous.clone(), true),
+        _ => return None,
+    };
+    let nv = original.first().map_or(0, Vec::len);
+    if nv == 0 || original.iter().any(|r| r.len() != nv) || !original.iter().flatten().all(|h| h[3] > 0.0) {
+        return None;
+    }
+    let (mut uk, mut vk, mut rows) = (u_knots.clone(), v_knots.clone(), original);
+    let mut rounds = 0;
+    loop {
+        let (along_v, along_u) = (any_turns_back(&rows), any_turns_back(&transposed_net(&rows)));
+        if !along_v && !along_u {
+            break;
+        }
+        if rounds == MAX_NET_REFINEMENTS {
+            return None;
+        }
+        rounds += 1;
+        if along_v {
+            let (k, r) = refine_lines(&vk, &rows, &span_middles(&vk))?;
+            (vk, rows) = (k, r);
+        }
+        if along_u {
+            let (k, c) = refine_lines(&uk, &transposed_net(&rows), &span_middles(&uk))?;
+            (uk, rows) = (k, transposed_net(&c));
+        }
+        if rows.len().saturating_mul(rows.first().map_or(0, Vec::len)) > crate::assembly::MAX_SPLINE_POINTS {
+            return None;
+        }
+    }
+    if rounds == 0 {
+        return None;
+    }
+    Some((
+        if rational {
+            BSurface::RationalSpline { u_knots: uk, v_knots: vk, homogeneous: rows }
+        } else {
+            BSurface::Spline { u_knots: uk, v_knots: vk, points: rows.iter().map(|r| r.iter().map(|h| [h[0], h[1], h[2]]).collect()).collect() }
+        },
+        rounds,
+    ))
+}
+
 /// Whether `c` is a B-spline (plain, or rational with positive weights) whose control points
 /// all lie within `tol` (mm) of the line through its first and last, which lie more than `tol`
 /// apart. Every point of such a curve is a convex combination of its control points, so the

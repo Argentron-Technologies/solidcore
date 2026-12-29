@@ -92,7 +92,7 @@ use crate::math::{Point3, Vec3, EFF_ZERO, EFF_ZERO_SQ, EFF_ZERO_SQRT, PI};
 use crate::nurbs::b_spline_curve::{BoundingBoxRequest, BoundingBoxes};
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::surface::surface::p2::PLANE_TYPE;
-use crate::surface::surface::SurfaceKind;
+use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::edgeuse::p2::{evaluate_binormal_step_off_into, BinormalEval, StepOffOptions};
 use crate::topology::{Brep, BrepEdit, EdgeId, EdgeuseId, FaceId, VertexId};
@@ -614,8 +614,9 @@ fn on_plane(brep: &Brep, eu: EdgeuseId) -> Result<bool> {
 /// the definitions show the surfaces to differ
 /// ([`crate::query::face::p1::faces_on_other_surfaces`]), or the surfaces are of different
 /// kinds that the definitions cannot compare (a blend and a cylinder, a B-spline and a
-/// plane). Faces of different kinds are one surface only where they stay within the
-/// tolerance of each other, and the held steps read exactly that: a coincidence that holds
+/// plane; a B-spline is of the kind recognised in it, [`recognised_kind`]). Faces of
+/// different kinds are one surface only where they stay within the tolerance of each other,
+/// and the held steps read exactly that: a coincidence that holds
 /// until a step leaves a face or the rounds run out is returned as before. Asked once and
 /// kept in `known`.
 ///
@@ -637,21 +638,21 @@ fn on_other_surfaces(
         eu1::face(b, eu)?.ok_or_else(|| null(OP_RADIAL, "edge use without face"))
     };
     let (f, other_f) = (face(brep, eu)?, face(other, other_eu)?);
-    let kind = |b: &Brep, f: FaceId| -> Result<std::mem::Discriminant<SurfaceKind>> {
-        Ok(std::mem::discriminant(
-            b.face(f)?
-                .surface
-                .as_ref()
-                .ok_or_else(|| null(OP_RADIAL, "face without surface"))?
-                .kind(),
-        ))
-    };
+    fn surface(b: &Brep, f: FaceId) -> Result<&Surface> {
+        b.face(f)?
+            .surface
+            .as_ref()
+            .ok_or_else(|| null(OP_RADIAL, "face without surface"))
+    }
+    let (s, other_s) = (surface(brep, f)?, surface(other, other_f)?);
     let apart = if crate::query::face::p1::faces_on_other_surfaces(k, brep, f, other, other_f)? {
         Surfaces::Other
-    } else if kind(brep, f)? != kind(other, other_f)? {
-        Surfaces::Kinds
-    } else {
+    } else if std::mem::discriminant(s.kind()) == std::mem::discriminant(other_s.kind())
+        || recognised_kind(k, s)? == recognised_kind(k, other_s)?
+    {
         Surfaces::Same
+    } else {
+        Surfaces::Kinds
     };
     *known = Some(apart);
     Ok(apart)
@@ -666,6 +667,24 @@ enum Surfaces {
     Other,
     /// Surfaces of different kinds the definitions cannot compare.
     Kinds,
+}
+
+/// Not upstream (K-6C-3): the kind a surface is read as by [`on_other_surfaces`]: a B-spline
+/// net's is that of the analytic recognised in it (`BSplineSurface::recognised_analytic`),
+/// any other surface's its own. A face split off a B-spline face is given that analytic
+/// (`copy_and_add_analytics`), so one surface comes to the merge as both a B-spline and an
+/// extrusion: two coaxial cylinders of radius 5, a rational B-spline and an extrusion split off
+/// its like, evaluate 2.5e-11 apart, past [`EFF_ZERO`], and read as different kinds the
+/// coincidence was held while the steps grew to 21 mm, past the faces' own extent, and the
+/// sector read there: the union deleted a face between a solid and the outside (`SolidLeaks`,
+/// status 1001).
+fn recognised_kind(k: &Kernel, s: &Surface) -> Result<std::mem::Discriminant<SurfaceKind>> {
+    if let SurfaceKind::BSpline(net) = s.kind() {
+        if let Some(analytic) = net.recognised_analytic(k)? {
+            return Ok(std::mem::discriminant(analytic.kind()));
+        }
+    }
+    Ok(std::mem::discriminant(s.kind()))
 }
 
 /// Whether a coincidence of two faces near the edge is held back while the steps grow
@@ -2554,6 +2573,68 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// K-6C-3: a cylinder's face on a rational B-spline net (a half turn of radius 6 as a cubic,
+    /// its weights 1/3 written to 11 digits, as STEP writers give them) and the same face on the
+    /// extrusion recognised in that net are on one surface, either way round. Beside a true
+    /// cylinder, which is another kind and no B-spline, the net still reads as another kind.
+    #[test]
+    fn a_b_spline_face_and_the_analytic_recognised_in_its_net_are_on_one_surface() {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::math::CPoint;
+        use crate::primitive::api_primitives::create_cylinder;
+        let mut k = Kernel::default();
+        let (x, y, r, h, w) = (61.3, 47.320_508_08, 6.0, 16.0, 0.333_333_333_33);
+        let row = [
+            (x + r, y, 1.0),
+            (x + r, y + 2.0 * r, w),
+            (x - r, y + 2.0 * r, w),
+            (x - r, y, 1.0),
+        ];
+        let net: Vec<Vec<CPoint>> = [0.0, h]
+            .iter()
+            .map(|&z| {
+                row.iter()
+                    .map(|&(px, py, w)| CPoint::new(px * w, py * w, z * w, w))
+                    .collect()
+            })
+            .collect();
+        let v = [0.0, 0.0, 0.0, 0.0, 30.0, 30.0, 30.0, 30.0];
+        let net =
+            BSplineSurface::from_data(1, 3, 1, 3, 3, 7, &net, &[0.0, 0.0, h, h], &v).unwrap();
+        let analytic = net.recognised_analytic(&k).unwrap().unwrap();
+        assert!(
+            matches!(analytic.kind(), SurfaceKind::SurfOfExtrusion(_)),
+            "{}",
+            analytic.type_string()
+        );
+        let mut on = |s: Option<Surface>| {
+            let mut b = create_cylinder(&mut k, Point3::new(x, y, 0.0), r, h).unwrap();
+            let (eu, f) = b
+                .edge_list()
+                .iter()
+                .flat_map(|&e| b.edge(e).unwrap().edgeuses.clone())
+                .filter_map(|eu| Some((eu, eu1::face(&b, eu).unwrap()?)))
+                .find(|&(_, f)| {
+                    let s = b.face(f).unwrap().surface.as_ref().unwrap();
+                    !matches!(s.kind(), SurfaceKind::Plane(_))
+                })
+                .expect("a use on the cylinder's side");
+            if s.is_some() {
+                b.face_mut(f).unwrap().surface = s;
+            }
+            (b, eu)
+        };
+        let (a, a_eu) = on(Some(Surface::from(net)));
+        let (b, b_eu) = on(Some(analytic));
+        let (c, c_eu) = on(None);
+        let read = |a: &Brep, a_eu, b: &Brep, b_eu| {
+            on_other_surfaces(&k, a, a_eu, b, b_eu, &mut None).unwrap()
+        };
+        assert!(read(&a, a_eu, &b, b_eu) == Surfaces::Same);
+        assert!(read(&b, b_eu, &a, a_eu) == Surfaces::Same);
+        assert!(read(&a, a_eu, &c, c_eu) == Surfaces::Kinds);
     }
 
     /// A box turned about one of its edges, which lies on a box's edge or on a cylinder's seam:

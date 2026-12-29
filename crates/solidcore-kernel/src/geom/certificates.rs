@@ -117,6 +117,11 @@ pub enum Proof {
     /// heals ask it of the same trims again. Its value is `2 polls + verdict`, exact below
     /// `2^52` polls.
     TrimImage = 10,
+    /// A section's certificate ([`crate::blend::repeats`]): kept there while one blend is tried,
+    /// not in this store.
+    SectionInOneBlend = 11,
+    /// A ball that touches two faces ([`crate::blend::repeats`]): kept there, as the certificate.
+    BallInOneBlend = 12,
 }
 
 /// The kernel's store of answers (see the module documentation).

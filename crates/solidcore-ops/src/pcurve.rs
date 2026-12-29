@@ -695,6 +695,15 @@ pub fn eval(c: &Curve2, t: f64) -> Option<[f64; 2]> {
     k::eval(&solidcore_convert::curve2(c), t)
 }
 
+/// Pcurve `c` cut exactly to `interval`, within its knot interval: the same curve on the
+/// smaller interval ([`solidcore::eval::pcurve::cut`]); `None` where the cut cannot be made.
+#[must_use]
+pub fn cut(c: &Curve2, interval: [f64; 2]) -> Option<Curve2> {
+    k::cut(solidcore_convert::curve2(c), interval)
+        .ok()
+        .map(solidcore_convert::record_curve2)
+}
+
 /// A record edge curve prepared for repeated point queries. Supports lines and
 /// polynomial or rational splines. The spline domain is retained so callers
 /// cannot accidentally use an extrapolated point to certify a trim.

@@ -1423,6 +1423,23 @@ fn straight_nurb_direction(cur: &crate::nurbs::crv_basic::Curve) -> Option<Vec3>
     Some(dir)
 }
 
+/// (not upstream) The ends of a segment that holds all of the straight B-spline `curve` over
+/// `ivl`, by its control points, whose hull the curve does not leave. `None` for any
+/// other curve.
+pub(super) fn straight_hull(curve: &Curve, ivl: &Extent1d) -> Option<[Point3; 2]> {
+    let CurveKind::BSpline(c) = curve.kind() else {
+        return None;
+    };
+    let seg = bspline_segment_on(c, ivl)?;
+    let dir = straight_nurb_direction(&seg)?;
+    let mut points = seg.cpts().iter().map(|c| c.to_euclid_and_w().0);
+    let from = points.next()?;
+    let (low, high) = points
+        .map(|p| (p - from).dot(dir))
+        .fold((0.0_f64, 0.0_f64), |(l, h), s| (l.min(s), h.max(s)));
+    Some([from + dir * low, from + dir * high])
+}
+
 /// Bernstein-enclosed check that a degree-2 clamped rational Bezier-span NURB `cur`
 /// (interior knots all multiplicity 2, as built by `BSplineCurve::create_circle_segment`
 /// and `Ellipse::make_nurb`) is a circular arc coaxial with `(center, axis)` in a plane

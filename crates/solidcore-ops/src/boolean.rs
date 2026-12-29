@@ -42,6 +42,7 @@ use solidcore::topology::brep::p3::{
     brep_copy, brep_copy_with_source_map, collapse_proved_coincident_two_edge_faces,
 };
 use solidcore::topology::brep::p4::shrink_folded_faces;
+use solidcore::topology::brep::seam_turn::store_exact_iso_curves;
 use solidcore::topology::brep::validation::update_tolerances_after_boolean;
 use solidcore::topology::brep::validity_failure;
 use solidcore::topology::edge;
@@ -115,13 +116,17 @@ fn finished(k: &mut Kernel, r: Brep, expect: Expect, contract: Contract) -> Kern
 /// elsewhere tolerances only grow. Without it, the validity check of [`finished`] refuses a
 /// sound result for a sub-micron gap. Either can itself fail with the kernel's error, which
 /// then comes back in place of the [`Error::NotSolidBecause`] the check would have given.
-/// Last, a tolerance the `coarser` operand's allows is made one the result's own allows
+/// Then a tolerance the `coarser` operand's allows is made one the result's own allows
 /// ([`CoarserTolerance::cover`]).
+/// Last (not upstream, K-B-8), an edge the boolean left as a curve on a surface along an iso line
+/// of it (a seam put in where a kept face crosses its surface's seam) is stored as that iso
+/// curve exactly ([`store_exact_iso_curves`]), so the record carries it.
 fn after_boolean(k: &mut Kernel, r: &mut Brep, coarser: CoarserTolerance) -> KernelResult<()> {
     shrink_folded_faces(k, r)?;
     update_tolerances_after_boolean(k, r)?;
     coarser.cover(k, r)?;
     collapse_proved_coincident_two_edge_faces(k, r)?;
+    store_exact_iso_curves(k, r)?;
     Ok(())
 }
 
@@ -1559,6 +1564,7 @@ pub fn union_all_with(bodies: Vec<Body>, contract: Contract) -> Result<Body> {
     }
     usable("union_all", &bodies)?;
     let balls = crate::session::ball_reading();
+    let mut passed = None;
     let d = run_taking("union_all", &operands(&bodies), |k| {
         let mut held: Vec<(Brep, Proof)> = bodies.iter().map(take).collect();
         let expect = expect_of(k, &mut held, contract)?;
@@ -1596,6 +1602,9 @@ pub fn union_all_with(bodies: Vec<Body>, contract: Contract) -> Result<Body> {
                             return Ok(Done::Refused(Error::NotSolidBecause(test)));
                         }
                     }
+                    // (not upstream: the result's next check is this one while nothing is
+                    // written to it, [`Body::validity_failure`])
+                    passed = Some(r.write_stamps());
                 }
                 let done = finished(k, r, expect, contract)?;
                 let done = kept.refute(k, done)?;
@@ -1612,7 +1621,8 @@ pub fn union_all_with(bodies: Vec<Body>, contract: Contract) -> Result<Body> {
         }
         Ok(done)
     })?;
-    result(d, Err(Error::Empty))?.ok_or(Error::Empty)
+    let united = result(d, Err(Error::Empty))?.ok_or(Error::Empty)?;
+    Ok(united.with_valid_at(passed))
 }
 
 /// One pairwise union step for [`union_all_with`]: bodies proved apart unite side by side, while
@@ -1986,6 +1996,39 @@ mod tests {
         let u = union_all(vec![a, b]).unwrap();
         let v = u.volume(1e-8).unwrap();
         assert!((v - 3.0).abs() < 3.0 * 1e-9, "{v}");
+    }
+
+    /// A union's result holds that it passed the validity check while nothing is written to its
+    /// B-rep, by a read or not; a union that ran no boolean ran no check, and a changed body and
+    /// one put in its place are checked. The answer is the check's either way.
+    #[test]
+    fn a_unions_result_is_not_checked_twice_until_it_is_written_to() {
+        all_fixes();
+        let boxes = |x: f64| {
+            vec![
+                make_box([0.0, 0.0, 0.0], [2.0, 1.0, 1.0]).unwrap(),
+                make_box([x, 0.0, 0.0], [2.0, 1.0, 1.0]).unwrap(),
+            ]
+        };
+        let u = union_all(boxes(1.0)).unwrap();
+        assert!(u.passed_validity());
+        assert_eq!(u.validity_failure().unwrap(), None);
+        let _ = u.volume(1e-8).unwrap();
+        assert!(u.passed_validity(), "a measure of a copy writes nothing");
+        let v = u.lock().vertex_list()[0];
+        let _ = u.lock().vertex_mut(v).unwrap();
+        assert!(!u.passed_validity(), "the B-rep was open to change");
+        assert_eq!(u.validity_failure().unwrap(), None);
+        assert!(!union_all(boxes(5.0)).unwrap().passed_validity());
+        let kept = union_all(boxes(1.0)).unwrap();
+        kept.take_from(&make_box([0.0; 3], [1.0; 3]).unwrap());
+        assert!(!kept.passed_validity(), "another B-rep");
+        // a body the check refuses is refused though the one before it passed
+        let open = union_all(boxes(1.0)).unwrap();
+        let v = open.lock().vertex_list()[0];
+        open.lock().vertex_mut(v).unwrap().point.x += 0.25;
+        assert!(!open.passed_validity());
+        assert!(open.validity_failure().unwrap().is_some());
     }
 
     /// Five overlapping boxes through `union_all`: three pairing levels, one operand carried

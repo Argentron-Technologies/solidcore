@@ -131,7 +131,11 @@ pub fn curve_interval(
             det::atan2((p - o).dot(y) / radii[1], (p - o).dot(x) / radii[0]).rem_euclid(TAU)
         })
     };
-    let (a0, a1) = (angle(t0)?, angle(t1)?);
+    // rem_euclid of a hair below zero rounds to TAU itself (TAU - 1e-17 == TAU in f64), so a start on the
+    // seam could come out as TAU and a full circle as [TAU, 2 TAU], outside the curve's [0, TAU) period:
+    // fold a start within rounding of TAU back to 0
+    let fold = |a: f64| if a >= TAU - 1e-12 { 0.0 } else { a };
+    let (a0, a1) = (fold(angle(t0)?), angle(t1)?);
     let sweep = (a1 - a0).rem_euclid(TAU);
     Some([a0, a0 + if sweep <= 1e-12 { TAU } else { sweep }])
 }
