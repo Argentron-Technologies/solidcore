@@ -37,7 +37,16 @@ fn section(points: &[[f64; 2]]) -> Vec<Curve> {
 /// `profile` screw-swept 8 turns of pitch 4 about z, as SolidCraft and faber sweep a thread
 /// (walls within pitch 1e-4 of their screw surfaces).
 fn screwed(profile: &[[f64; 2]]) -> Body {
-    screw_sweep(&section(profile), [0.0; 3], [0.0, 0.0, 1.0], 4.0, TURNS, None, 4e-4).unwrap()
+    screw_sweep(
+        &section(profile),
+        [0.0; 3],
+        [0.0, 0.0, 1.0],
+        4.0,
+        TURNS,
+        None,
+        4e-4,
+    )
+    .unwrap()
 }
 
 /// The triangle on the core's surface, centred at z = 4.
@@ -59,7 +68,10 @@ fn valid_of_volume(b: &Body, want: f64) {
     let report = b.check(CheckLevel::All).unwrap();
     assert!(report.is_valid(), "{}", report.text);
     let got = volume(b);
-    assert!((got - want).abs() <= 1e-9 * want, "volume {got}, want {want}");
+    assert!(
+        (got - want).abs() <= 1e-9 * want,
+        "volume {got}, want {want}"
+    );
 }
 
 #[test]
@@ -68,16 +80,41 @@ fn a_screwed_ridge_whose_base_lies_on_the_core_joins_cuts_and_meets_it_along_a_f
     let v = volume(&r);
     assert!((v - RIDGE).abs() <= 1e-9 * RIDGE, "ridge {v}, want {RIDGE}");
     // they share the cylinder strip under the base and no volume
-    valid_of_volume(&boolean(core(), ridge(), BooleanOp::Union).unwrap().unwrap(), CORE + RIDGE);
-    valid_of_volume(&boolean(core(), ridge(), BooleanOp::Subtract).unwrap().unwrap(), CORE);
-    assert!(boolean(core(), ridge(), BooleanOp::Intersect).unwrap().is_none());
+    valid_of_volume(
+        &boolean(core(), ridge(), BooleanOp::Union).unwrap().unwrap(),
+        CORE + RIDGE,
+    );
+    valid_of_volume(
+        &boolean(core(), ridge(), BooleanOp::Subtract)
+            .unwrap()
+            .unwrap(),
+        CORE,
+    );
+    assert!(boolean(core(), ridge(), BooleanOp::Intersect)
+        .unwrap()
+        .is_none());
 }
 
 #[test]
 fn a_screwed_ridge_sunk_into_the_core_adds_its_part_outside() {
     // the stub, 0.5 x 3 at r 7.5 to 8, lies inside the core
     let stub = 1.5 * TAU * 7.75 * TURNS;
-    valid_of_volume(&boolean(core(), sunk_ridge(), BooleanOp::Union).unwrap().unwrap(), CORE + RIDGE);
-    valid_of_volume(&boolean(core(), sunk_ridge(), BooleanOp::Subtract).unwrap().unwrap(), CORE - stub);
-    valid_of_volume(&boolean(core(), sunk_ridge(), BooleanOp::Intersect).unwrap().unwrap(), stub);
+    valid_of_volume(
+        &boolean(core(), sunk_ridge(), BooleanOp::Union)
+            .unwrap()
+            .unwrap(),
+        CORE + RIDGE,
+    );
+    valid_of_volume(
+        &boolean(core(), sunk_ridge(), BooleanOp::Subtract)
+            .unwrap()
+            .unwrap(),
+        CORE - stub,
+    );
+    valid_of_volume(
+        &boolean(core(), sunk_ridge(), BooleanOp::Intersect)
+            .unwrap()
+            .unwrap(),
+        stub,
+    );
 }

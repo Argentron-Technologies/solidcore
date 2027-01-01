@@ -1,6 +1,6 @@
-# Kernel fixes on `main`
+# Kernel fixes on `argentron`
 
-`main` is upstream solidcore (tangency-labs/solidcore `main` at `ab62149181`, 2026-12-27)
+This branch is upstream solidcore (tangency-labs/solidcore `main` at `0c99928195`, 2027-01-01)
 plus only the bug fixes below. Nothing else of the old `mechfaber-perf` line is in it: no
 behaviour change, no new kernel feature, no edit of an upstream test's expectations. Every fix
 comes with its pinning tests (only added tests). Each one was run on plain upstream first and
@@ -100,6 +100,9 @@ they leave every number the same; their tests compare with the old code or the f
   (`a_ray_finds_on_a_spline_face_what_a_search_of_every_cell_finds`,
   `a_cell_with_a_side_too_short_to_square_is_kept_within_its_reach`) test only that search and are
   left out with it.
+- Since 2027-01-01 upstream can prepare one face of a body alone (`27eb9e5e1`, `3aa981eec`), and takes
+  the boxes and chord errors of the other faces from their edges' samples. Spline edges are sampled
+  there as `build` samples them here (`boundary_samples`), so both give the same numbers.
 
 ### 8. STEP import: arc and spline edge ends a hair off a knot are read on it; zigzag nets refined
 - What was wrong: imported bodies failed the kernel check because of exporter rounding. An arc
@@ -142,18 +145,11 @@ they leave every number the same; their tests compare with the old code or the f
 - Files: `crates/solidcore-kernel/src/eval/label.rs`
 - Test: solidcore-ops `seam_start_interval::a_placed_full_circle_reads_back_as_one_turn_from_its_seam`
 
-### 12. Boolean: edges along exact iso lines are stored as the iso curve (K-B-8)
-- What was wrong: a boolean of faces on one closed surface, with their seams in different
-  places, puts in an edge along the seam ruling as a curve on the surface. The record cannot
-  carry that, so `to_record` refused the result ("an edge curve with no B-spline form has no
-  exact record").
-- Fix: `after_boolean` stores such an edge as the exact iso curve: the same curve, in the form
-  the record carries.
-- Files: `crates/solidcore-kernel/src/topology/brep/seam_turn.rs`, `crates/solidcore-ops/src/boolean.rs`
+### 12. Dropped 2027-01-01: edges along iso lines stored as the iso curve (K-B-8) is upstream's own fix now
+- Upstream `46187a595` (Merge #37270, `store_exact_iso_edges`) does this inside the boolean's merge,
+  and also checks that the edge's trims come back from the curve it stores. Our
+  `store_exact_iso_curves` is gone. Our test is kept and passes on it.
 - Test: solidcore-ops `boolean_coincident_seam::a_cut_of_a_wall_across_a_coincident_cylinders_seam_is_written_exactly`
-  Since 2026-12-26 upstream joins the two pieces of the cylinder there, so the test expects 19
-  faces, 53 edges and 36 vertices. Plain upstream at `ab62149181` passes it too: the test no longer
-  shows that the fix is needed.
 
 ### 13. Dropped 2026-12-24: the extrusion STEP/NURB round trip (K-FIL-1) is upstream's own fix now
 - Upstream `7dbd4da80e` (Merge #34465, `arc_angle_rounding`) allows the same rounding for an arc's

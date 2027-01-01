@@ -219,22 +219,7 @@ impl Exact {
 
     /// The parameters it was sampled at, in the boundary's order, as [`build`] samples a curve.
     fn params(&self) -> Vec<f64> {
-        let mut ts = Vec::new();
-        for w in self.breaks.windows(2) {
-            let (Some(t0), Some(t1)) = (w.first(), w.get(1)) else {
-                continue;
-            };
-            for i in 0..self.per_break {
-                ts.push(t0 + (t1 - t0) * i as f64 / self.per_break as f64);
-            }
-        }
-        if let Some(last) = self.breaks.last() {
-            ts.push(*last);
-        }
-        if !self.forward {
-            ts.reverse();
-        }
-        ts
+        samples(&self.breaks, self.per_break, self.forward)
     }
 
     /// Its chord: its first and last samples.
@@ -778,6 +763,138 @@ fn spline_piece_samples(c: &C3, [t0, t1]: [f64; 2], sag: f64, per_break: usize) 
     }
 }
 
+/// The parameters [`build`] samples the boundary curve `c` at, in the boundary's order: a spline's
+/// pieces as their curvature needs for chords within `sag` ([`spline_piece_samples`]), any other
+/// curve, and a spline with no `sag` to hold, [`samples`].
+fn boundary_samples(c: &C3, sag: Option<f64>, per_break: usize, forward: bool) -> Vec<f64> {
+    let breaks = c.breaks();
+    let Some(sag) = sag.filter(|_| matches!(c, C3::Spline { .. })) else {
+        return samples(&breaks, per_break, forward);
+    };
+    let mut ts = Vec::new();
+    for w in breaks.windows(2) {
+        let (Some(t0), Some(t1)) = (w.first(), w.get(1)) else {
+            continue;
+        };
+        let n = spline_piece_samples(c, [*t0, *t1], sag, per_break);
+        for i in 0..n {
+            ts.push(t0 + (t1 - t0) * i as f64 / n as f64);
+        }
+    }
+    if let Some(last) = breaks.last() {
+        ts.push(*last);
+    }
+    if !forward {
+        ts.reverse();
+    }
+    ts
+}
+
+/// The parameters a boundary curve with these `breaks` is sampled at, in the boundary's order:
+/// `per_break` from each break to the next, and the last break (in reverse unless `forward`).
+fn samples(breaks: &[f64], per_break: usize, forward: bool) -> Vec<f64> {
+    let mut ts = Vec::new();
+    for w in breaks.windows(2) {
+        let (Some(t0), Some(t1)) = (w.first(), w.get(1)) else {
+            continue;
+        };
+        for i in 0..per_break {
+            ts.push(t0 + (t1 - t0) * i as f64 / per_break as f64);
+        }
+    }
+    if let Some(last) = breaks.last() {
+        ts.push(*last);
+    }
+    if !forward {
+        ts.reverse();
+    }
+    ts
+}
+
+/// What an edge adds to the box and the chord error of a face it bounds, from the samples
+/// [`build`] takes of it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct EdgeSpan {
+    lo: Vec3,
+    hi: Vec3,
+    /// The largest distance between the curve and its chords, walked forward and in reverse: the
+    /// distance to a chord can round differently from its other end.
+    chord_error: [f64; 2],
+}
+
+impl EdgeSpan {
+    fn of(curve: &C3, sag: Option<f64>, per_break: usize) -> EdgeSpan {
+        let mut span = EdgeSpan {
+            lo: Vec3::new(f64::MAX, f64::MAX, f64::MAX),
+            hi: Vec3::new(f64::MIN, f64::MIN, f64::MIN),
+            chord_error: [0.; 2],
+        };
+        let mut before: Option<(f64, Vec3)> = None;
+        for t in boundary_samples(curve, sag, per_break, true) {
+            let p = curve.at(t);
+            span.lo = span.lo.min(p);
+            span.hi = span.hi.max(p);
+            if let Some((tq, q)) = before {
+                let m = curve.at(0.5 * (t + tq));
+                let [forward, reverse] = &mut span.chord_error;
+                *forward = forward.max(m.dist_to_segment(q, p));
+                *reverse = reverse.max(m.dist_to_segment(p, q));
+            }
+            before = Some((t, p));
+        }
+        span
+    }
+}
+
+/// Why a trim [`left_out`] classifies nothing.
+const NOT_ASKED_FOR: &str = "not asked for";
+
+/// The trim of a face whose boundary is not asked for ([`super::prepare_face`]): it holds no
+/// samples and classifies nothing, but its box and chord error are the ones [`build`] gives.
+/// `spans` has a place for each of `edges`, filled when the first such face uses the edge. A spline
+/// is sampled as fine as the face's own size asks ([`spline_sag_target`]), so its span is this
+/// face's alone and is not kept.
+pub(crate) fn left_out(
+    face: &Face,
+    edges: &[C3],
+    spans: &mut [Option<EdgeSpan>],
+    per_break: usize,
+) -> Trim {
+    let mut trim = Trim {
+        uv: Runs::new(),
+        period: [None; 2],
+        inside: None,
+        chords: Vec::new(),
+        exact: Vec::new(),
+        pieces: Vec::new(),
+        chord_error: 0.,
+        lo: Vec3::new(f64::MAX, f64::MAX, f64::MAX),
+        hi: Vec3::new(f64::MIN, f64::MIN, f64::MIN),
+        unsupported: Some(NOT_ASKED_FOR),
+        index: None,
+        grid: None,
+    };
+    let sag_target = spline_sag_target(face, edges);
+    for u in uses(face) {
+        let edge = u.edge as usize;
+        let (Some(curve), Some(kept)) = (edges.get(edge), spans.get_mut(edge)) else {
+            continue;
+        };
+        let span = if matches!(curve, C3::Spline { .. }) {
+            EdgeSpan::of(curve, sag_target, per_break)
+        } else {
+            *kept.get_or_insert_with(|| EdgeSpan::of(curve, None, per_break))
+        };
+        trim.lo = trim.lo.min(span.lo);
+        trim.hi = trim.hi.max(span.hi);
+        let [forward, reverse] = span.chord_error;
+        trim.chord_error = trim
+            .chord_error
+            .max(if u.forward { forward } else { reverse });
+    }
+    trim
+}
+
 pub(crate) fn build(face: &Face, edges: &[C3], surface: &S3, per_break: usize) -> Trim {
     let period = surface.periods();
     let mut segs = Runs::new();
@@ -812,30 +929,11 @@ pub(crate) fn build(face: &Face, edges: &[C3], surface: &S3, per_break: usize) -
                 continue;
             };
             let is_seam = counts.get(&u.edge).copied().unwrap_or(0) > 1;
-            let mut ts = Vec::new();
             let b = c.breaks();
+            let ts = boundary_samples(c, sag_target, per_break, u.forward);
             // A line or a circular arc is kept as itself ([`Exact`]); another curve keeps every chord.
             let kept = Exact::of(chords.len(), c, &b, per_break, u.forward);
             let is_exact = kept.is_some();
-            // A spline kept as a chain of chords is sampled as its pieces' curvature needs.
-            let target = sag_target.filter(|_| !is_exact && matches!(c, C3::Spline { .. }));
-            for w in b.windows(2) {
-                let (Some(t0), Some(t1)) = (w.first(), w.get(1)) else {
-                    continue;
-                };
-                let n = target.map_or(per_break, |sag| {
-                    spline_piece_samples(c, [*t0, *t1], sag, per_break)
-                });
-                for i in 0..n {
-                    ts.push(t0 + (t1 - t0) * i as f64 / n as f64);
-                }
-            }
-            if let Some(last) = b.last() {
-                ts.push(*last);
-            }
-            if !u.forward {
-                ts.reverse();
-            }
             exact.extend(kept);
             let from = pts.len();
             let mut prev3: Option<(f64, Vec3)> = None;
@@ -1032,6 +1130,11 @@ fn point_segment(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
 }
 
 impl Trim {
+    /// Whether the boundary was not asked for ([`left_out`]).
+    pub(crate) fn is_left_out(&self) -> bool {
+        self.unsupported == Some(NOT_ASKED_FOR)
+    }
+
     /// An estimate of the heap the trim holds: its boundary in the chart and in space, and the
     /// indexes over them. A circle alone is `trim_samples` chords per break.
     pub(crate) fn heap_bytes(&self) -> usize {

@@ -52,7 +52,13 @@ fn a_sweep_of_a_short_arc_far_out_is_valid() {
             line(at(0.0), a0),
         ];
         let refs: Vec<Option<&Curve>> = profile.iter().map(Some).collect();
-        solidcore::sweep::api_brep::create_linear_sweep(k, &refs, Vec3::new(0.0, 0.0, 1.0), 5.0, true)
+        solidcore::sweep::api_brep::create_linear_sweep(
+            k,
+            &refs,
+            Vec3::new(0.0, 0.0, 1.0),
+            5.0,
+            true,
+        )
     })
     .unwrap();
     let body = Body::new(b);

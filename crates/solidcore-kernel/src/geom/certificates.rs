@@ -111,6 +111,15 @@ pub enum Proof {
     /// the face beyond), as a verdict. A round is asked several times over, with each way its
     /// overflow is handled and with its edge split at a seam, and met the same face each time.
     OffsetUnfolded = 7,
+    /// One span of a blend's net, between two stations of its definition, bounded against the
+    /// definition (`blend::fillet_section::recertify`'s `spans_of_definition`): what an extension
+    /// or an offset of a round is made of. A shell tried several ways extends and offsets the same
+    /// rounds by the same distances each time.
+    BlendSpan = 8,
+    /// A blend's net recertified against its definition by the content of both
+    /// (`blend::fillet_section::recertify`), for a blend that has no record yet
+    /// ([`Self::ProceduralBlend`]): the offset of a round, made again by each try of a shell.
+    BlendNet = 9,
     /// A UV trim's image on its surface (or a curve in space) certified to clear a radius of
     /// curvature or a speed over a range of the trim (`nurbs::b_spline_curve::trim_image`), with
     /// the times its pieces polled the kernel's stop: the read's trims, the body check and the
@@ -119,9 +128,19 @@ pub enum Proof {
     TrimImage = 10,
     /// A section's certificate ([`crate::blend::repeats`]): kept there while one blend is tried,
     /// not in this store.
-    SectionInOneBlend = 11,
+    SectionInOneBlend = 1001,
     /// A ball that touches two faces ([`crate::blend::repeats`]): kept there, as the certificate.
-    BallInOneBlend = 12,
+    /// (Both numbered apart from upstream's, which take the next ones.)
+    BallInOneBlend = 1002,
+    /// Whether a NURBS surface lies on an analytic surface (`surface::implicit::lies_on`), as a
+    /// verdict. Every blend face of a body asks it of its supports and its net whenever the
+    /// body is written to its record or read back from it, so each feature of a design asked it
+    /// again of every round made before it.
+    OnImplicit = 11,
+    /// Whether the revolved arc of a circle-class round reads back as a torus from its NURBS
+    /// form (`surface::procedural_blend::convert`), as a verdict: asked of each such face
+    /// whenever its body is written to its record.
+    TorusForm = 12,
 }
 
 /// The kernel's store of answers (see the module documentation).

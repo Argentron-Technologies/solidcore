@@ -14,7 +14,15 @@ fn all_fixes() {
 
 /// The profile swept `height` along +z.
 fn swept(profile: &[Curve], height: f64) -> Body {
-    extrude(profile, [0.0, 0.0, 1.0], height, 0.0, DraftCorner::default(), true).unwrap()
+    extrude(
+        profile,
+        [0.0, 0.0, 1.0],
+        height,
+        0.0,
+        DraftCorner::default(),
+        true,
+    )
+    .unwrap()
 }
 
 /// `a` less `b`.
@@ -82,6 +90,16 @@ fn a_cut_of_a_wall_across_a_coincident_cylinders_seam_is_written_exactly() {
     let (record, _) = r.to_record().unwrap();
     let want = 44352.0 + 245.0 * PI;
     let got = r.volume(1e-8).unwrap();
-    assert!((got - want).abs() <= 1e-7 * want, "{got}, closed form {want}");
-    assert_eq!((record.faces.len(), record.edges.len(), record.vertices.len()), (19, 53, 36));
+    assert!(
+        (got - want).abs() <= 1e-7 * want,
+        "{got}, closed form {want}"
+    );
+    assert_eq!(
+        (
+            record.faces.len(),
+            record.edges.len(),
+            record.vertices.len()
+        ),
+        (19, 53, 36)
+    );
 }

@@ -96,7 +96,10 @@ fn chain(b: &Body) -> (solidcore_ops::Order, Vec<usize>) {
     let mut picked = Vec::new();
     for (i, e) in rec.edges.iter().enumerate() {
         let [s, t] = e.vertices;
-        let (p, q) = (rec.vertices[s as usize].point, rec.vertices[t as usize].point);
+        let (p, q) = (
+            rec.vertices[s as usize].point,
+            rec.vertices[t as usize].point,
+        );
         let on = |k: usize, v: f64| (p[k] - v).abs() < 1e-9 && (q[k] - v).abs() < 1e-9;
         if on(2, 5.0) && !(on(1, 0.0) || on(0, 20.0) || on(0, 0.0)) {
             picked.push(i);
@@ -133,7 +136,11 @@ fn blended(convex: bool, kind: Blend) -> (f64, f64, usize, f64) {
     )
     .unwrap_or_else(|e| panic!("convex {convex} {kind:?}: {e:?}"));
     let report = copy.check(CheckLevel::All).unwrap();
-    assert_eq!(report.failures, 0, "convex {convex} {kind:?}: {}", report.text);
+    assert_eq!(
+        report.failures, 0,
+        "convex {convex} {kind:?}: {}",
+        report.text
+    );
     let (rec, _) = copy.to_record().unwrap();
     let tolerance = rec.edges.iter().map(|e| e.tolerance).fold(0.0, f64::max);
     (v0, copy.volume(1e-12).unwrap(), rec.faces.len(), tolerance)
@@ -152,13 +159,29 @@ fn a_chamfer_along_a_tangent_chain_through_a_tiny_arc_builds_at_the_kernels_tole
     ] {
         let (v0, v, faces, tolerance) = blended(convex, Blend::Chamfer);
         assert!((v0 - volume).abs() < 1e-6, "convex {convex}: prism {v0:.9}");
-        assert!((v - chamfered).abs() < 1e-6, "convex {convex}: chamfered {v:.9}");
-        assert!((v0 - v - 2.5).abs() < 1e-6, "convex {convex}: removed {}", v0 - v);
+        assert!(
+            (v - chamfered).abs() < 1e-6,
+            "convex {convex}: chamfered {v:.9}"
+        );
+        assert!(
+            (v0 - v - 2.5).abs() < 1e-6,
+            "convex {convex}: removed {}",
+            v0 - v
+        );
         assert_eq!(faces, 11, "convex {convex}: chamfer faces");
-        assert!(tolerance <= 1e-4, "convex {convex}: chamfer edge tolerance {tolerance:e}");
+        assert!(
+            tolerance <= 1e-4,
+            "convex {convex}: chamfer edge tolerance {tolerance:e}"
+        );
         let (_, v, faces, tolerance) = blended(convex, Blend::Round);
-        assert!((v - rounded).abs() < 1e-6, "convex {convex}: rounded {v:.9}");
+        assert!(
+            (v - rounded).abs() < 1e-6,
+            "convex {convex}: rounded {v:.9}"
+        );
         assert_eq!(faces, round_faces, "convex {convex}: round faces");
-        assert!(tolerance <= 1e-4, "convex {convex}: round edge tolerance {tolerance:e}");
+        assert!(
+            tolerance <= 1e-4,
+            "convex {convex}: round edge tolerance {tolerance:e}"
+        );
     }
 }

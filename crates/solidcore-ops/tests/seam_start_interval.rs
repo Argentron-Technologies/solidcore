@@ -22,7 +22,12 @@ fn disc_placed(center: [f64; 2], deg: f64) -> Body {
     let a = deg.to_radians();
     let (c, s) = (a.cos(), a.sin());
     // row-vector matrix: rows are the images of x, y, z; the last row the translation
-    let m = [[c, s, 0.0, 0.0], [-s, c, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [center[0], center[1], 0.0, 1.0]];
+    let m = [
+        [c, s, 0.0, 0.0],
+        [-s, c, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [center[0], center[1], 0.0, 1.0],
+    ];
     disc.transform(&m).expect("transform");
     disc
 }
@@ -42,8 +47,12 @@ fn a_placed_full_circle_reads_back_as_one_turn_from_its_seam() {
         let (rec, _) = body.to_record().expect("record");
         for e in &rec.edges {
             let iv = edge_curve_interval(e).expect("interval");
-            assert!(iv[0] >= 0.0 && iv[0] < TAU, "start {iv:?} at {center:?} turned {deg}");
-            Curve::from_record(&e.curve, iv).unwrap_or_else(|err| panic!("{center:?} turned {deg}: {iv:?}: {err:?}"));
+            assert!(
+                iv[0] >= 0.0 && iv[0] < TAU,
+                "start {iv:?} at {center:?} turned {deg}"
+            );
+            Curve::from_record(&e.curve, iv)
+                .unwrap_or_else(|err| panic!("{center:?} turned {deg}: {iv:?}: {err:?}"));
         }
     }
 }

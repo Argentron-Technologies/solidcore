@@ -25,18 +25,12 @@ mod blend;
 mod blend_chamfer_corner;
 #[path = "../blend_crossing.rs"]
 mod blend_crossing;
+#[path = "../blend_end_past_the_part.rs"]
+mod blend_end_past_the_part;
 #[path = "../blend_hollow.rs"]
 mod blend_hollow;
 #[path = "../blend_overflow_first.rs"]
 mod blend_overflow_first;
-#[path = "../blend_tiny_tangent_arc.rs"]
-mod blend_tiny_tangent_arc;
-#[path = "../boolean_coincident_seam.rs"]
-mod boolean_coincident_seam;
-#[path = "../extrude_short_arc.rs"]
-mod extrude_short_arc;
-#[path = "../seam_start_interval.rs"]
-mod seam_start_interval;
 #[path = "../blend_pinched_chamfer_rail.rs"]
 mod blend_pinched_chamfer_rail;
 #[path = "../blend_room.rs"]
@@ -47,6 +41,10 @@ mod blend_seam_band;
 mod blend_sphere_seam_corner;
 #[path = "../blend_surface.rs"]
 mod blend_surface;
+#[path = "../blend_tiny_tangent_arc.rs"]
+mod blend_tiny_tangent_arc;
+#[path = "../boolean_coincident_seam.rs"]
+mod boolean_coincident_seam;
 #[path = "../centerline.rs"]
 mod centerline;
 #[path = "../check_cost.rs"]
@@ -97,6 +95,8 @@ mod extend_dispatch;
 mod extend_plane;
 #[path = "../extend_split_sheet.rs"]
 mod extend_split_sheet;
+#[path = "../extrude_short_arc.rs"]
+mod extrude_short_arc;
 #[path = "../face_cvs.rs"]
 mod face_cvs;
 #[path = "../face_surface_eval.rs"]
@@ -109,6 +109,8 @@ mod fast_tangency;
 mod fillet_sheets_long_run;
 #[path = "../heal.rs"]
 mod heal;
+#[path = "../hlr_edge_past_its_outline.rs"]
+mod hlr_edge_past_its_outline;
 #[path = "../issue_22467_far_origin_fillet_boolean.rs"]
 mod issue_22467_far_origin_fillet_boolean;
 #[path = "../issue_22820_dome_boolean_regression.rs"]
@@ -133,12 +135,16 @@ mod issue_2947_basin_mitre_creases;
 mod issue_2952_tee_equal;
 #[path = "../issue_2953_drafted_peg.rs"]
 mod issue_2953_drafted_peg;
+#[path = "../issue_3780_union_seam_record.rs"]
+mod issue_3780_union_seam_record;
 #[path = "../measure.rs"]
 mod measure;
 #[path = "../normal_drop.rs"]
 mod normal_drop;
 #[path = "../offset_bent_sheet.rs"]
 mod offset_bent_sheet;
+#[path = "../offset_face_sheet.rs"]
+mod offset_face_sheet;
 #[path = "../offset_history.rs"]
 mod offset_history;
 #[path = "../offset_keeps_rounds.rs"]
@@ -183,8 +189,12 @@ mod round_end_across_a_smooth_run;
 mod round_ending_at_a_slight_bend;
 #[path = "../round_on_noisy_cylinders.rs"]
 mod round_on_noisy_cylinders;
+#[path = "../round_over_a_cliff_beside_a_mitred_end.rs"]
+mod round_over_a_cliff_beside_a_mitred_end;
 #[path = "../round_runs_out_past_its_side_edge.rs"]
 mod round_runs_out_past_its_side_edge;
+#[path = "../seam_start_interval.rs"]
+mod seam_start_interval;
 #[path = "../sheet_reverse.rs"]
 mod sheet_reverse;
 #[path = "../shell_circle_to_slot.rs"]
@@ -203,6 +213,8 @@ mod shell_rib_at_width;
 mod shell_slots_meet;
 #[path = "../shell_touching_corners.rs"]
 mod shell_touching_corners;
+#[path = "../smooth_round.rs"]
+mod smooth_round;
 #[path = "../step_assembly_real.rs"]
 mod step_assembly_real;
 #[path = "../stitch.rs"]
